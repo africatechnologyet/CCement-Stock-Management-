@@ -1,0 +1,13 @@
+.git
+.github
+.DS_Store
+.env
+.env.*
+!.env.example
+*.save
+*.bak
+*.sh
+__pycache__/
+*.pyc
+*.db
+*.sqlite

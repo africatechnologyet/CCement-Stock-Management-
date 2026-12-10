@@ -38,11 +38,24 @@ async def _seed_defaults(session):
             session.add(StockSettings(key=k, value=v))
     await session.commit()
 
-async def _update_stock_atomic(session, delta):
-    stmt = update(StockSettings).where(StockSettings.key == "current_stock").values(value=func.cast(StockSettings.value, Float) + delta).returning(StockSettings.value)
-    result = await session.execute(stmt)
-    await session.commit()
-    return float(result.scalar_one())
+async def _apply_stock_change(session, delta):
+    """Lock the stock row, check it cannot go negative, and apply delta.
+
+    Does not commit: the caller inserts its ledger row and commits both together,
+    so a failure can never leave stock changed without a matching record.
+    """
+    row = await session.scalar(
+        select(StockSettings).where(StockSettings.key == "current_stock").with_for_update()
+    )
+    if row is None:
+        raise ValueError("Cement stock setting is not initialized.")
+    current = float(row.value)
+    new_stock = current + delta
+    if new_stock < 0:
+        raise ValueError(f"Insufficient stock. Available: {current:,.0f} kg")
+    row.value = str(new_stock)
+    row.updated_at = datetime.utcnow()
+    return new_stock
 
 async def get_setting(session, key):
     row = await session.scalar(select(StockSettings).where(StockSettings.key == key))
@@ -89,9 +102,13 @@ async def update_user_role(session, tid, role):
 
 async def add_receipt(session, storekeeper_id, supplier_name, truck_number, quantity_kg):
     if quantity_kg <= 0: raise ValueError("Quantity must be positive")
-    new_stock = await _update_stock_atomic(session, quantity_kg)
-    r = CementReceipt(storekeeper_id=storekeeper_id, supplier_name=supplier_name, truck_number=truck_number, quantity_kg=quantity_kg, stock_after=new_stock)
-    session.add(r); await session.commit(); await session.refresh(r); return r, new_stock
+    try:
+        new_stock = await _apply_stock_change(session, quantity_kg)
+        r = CementReceipt(storekeeper_id=storekeeper_id, supplier_name=supplier_name, truck_number=truck_number, quantity_kg=quantity_kg, stock_after=new_stock)
+        session.add(r); await session.commit()
+    except Exception:
+        await session.rollback(); raise
+    await session.refresh(r); return r, new_stock
 
 async def get_receipts(session, user_id=None, offset=0, limit=10):
     q = select(CementReceipt).order_by(CementReceipt.timestamp.desc()).offset(offset).limit(limit)
@@ -105,11 +122,13 @@ async def get_receipts_count(session, user_id=None):
 
 async def add_consumption(session, operator_id, quantity_kg, cubic_meters=None, kg_per_m3=None, project_name=None, concrete_grade=None):
     if quantity_kg <= 0: raise ValueError("Quantity must be positive")
-    current = await get_current_stock(session)
-    if quantity_kg > current: raise ValueError(f"Insufficient stock. Available: {current:,.0f} kg")
-    new_stock = await _update_stock_atomic(session, -quantity_kg)
-    c = CementConsumption(operator_id=operator_id, quantity_kg=quantity_kg, cubic_meters=cubic_meters, kg_per_m3=kg_per_m3, project_name=project_name, concrete_grade=concrete_grade, stock_after=new_stock)
-    session.add(c); await session.commit(); await session.refresh(c); return c, new_stock
+    try:
+        new_stock = await _apply_stock_change(session, -quantity_kg)
+        c = CementConsumption(operator_id=operator_id, quantity_kg=quantity_kg, cubic_meters=cubic_meters, kg_per_m3=kg_per_m3, project_name=project_name, concrete_grade=concrete_grade, stock_after=new_stock)
+        session.add(c); await session.commit()
+    except Exception:
+        await session.rollback(); raise
+    await session.refresh(c); return c, new_stock
 
 
 async def add_external_trip_consumption(
@@ -196,12 +215,13 @@ async def get_consumptions_count(session, user_id=None):
 async def add_adjustment(session, admin_id, adjustment_type, quantity_kg, reason):
     if quantity_kg <= 0: raise ValueError("Quantity must be positive")
     delta = quantity_kg if adjustment_type == AdjustmentType.ADD else -quantity_kg
-    if adjustment_type == AdjustmentType.DEDUCT:
-        current = await get_current_stock(session)
-        if quantity_kg > current: raise ValueError(f"Cannot deduct more than current stock ({current:,.0f} kg)")
-    new_stock = await _update_stock_atomic(session, delta)
-    a = StockAdjustment(admin_id=admin_id, adjustment_type=adjustment_type, quantity_kg=quantity_kg, reason=reason, stock_after=new_stock)
-    session.add(a); await session.commit(); await session.refresh(a); return a, new_stock
+    try:
+        new_stock = await _apply_stock_change(session, delta)
+        a = StockAdjustment(admin_id=admin_id, adjustment_type=adjustment_type, quantity_kg=quantity_kg, reason=reason, stock_after=new_stock)
+        session.add(a); await session.commit()
+    except Exception:
+        await session.rollback(); raise
+    await session.refresh(a); return a, new_stock
 
 
 async def get_active_cement_factors(session):
