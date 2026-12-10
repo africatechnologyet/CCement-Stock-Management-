@@ -10,19 +10,10 @@ class Config:
     DEFAULT_LOW_STOCK_KG = float(os.getenv("DEFAULT_LOW_STOCK_KG", "20000"))
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
     TIMEZONE = os.getenv("TIMEZONE", "Africa/Addis_Ababa")
-    ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "admin_token")
-    STOREKEEPER_TOKEN = os.getenv("STOREKEEPER_TOKEN", "storekeeper_token")
-    OPERATOR_TOKEN = os.getenv("OPERATOR_TOKEN", "operator_token")
 
     @classmethod
     def validate(cls):
         if not cls.BOT_TOKEN:
             raise ValueError("BOT_TOKEN required")
-        if cls.ADMIN_TOKEN == "admin_token":
-            print("⚠️ WARNING: Using default ADMIN_TOKEN – change in .env")
-        if cls.STOREKEEPER_TOKEN == "storekeeper_token":
-            print("⚠️ WARNING: Using default STOREKEEPER_TOKEN – change in .env")
-        if cls.OPERATOR_TOKEN == "operator_token":
-            print("⚠️ WARNING: Using default OPERATOR_TOKEN – change in .env")
 
 config = Config()
