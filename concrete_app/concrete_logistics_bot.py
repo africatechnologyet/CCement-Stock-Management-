@@ -51,8 +51,11 @@ log = logging.getLogger(__name__)
 # Conversation states — no overlaps
 (ASK_JOB, ASK_GRADE, ASK_PLATE, ASK_PLATE_MANUAL,
  ASK_VOLUME, CONFIRM_TRIP) = range(6)
+CONFIRM_SAVE     = 6
 ASK_NEW_JOB_NAME = 10
+CONFIRM_NEW_JOB  = 11
 ASK_NEW_TRUCK    = 20
+CONFIRM_NEW_TRUCK = 21
 
 
 # ─────────────────────────────────────────────
@@ -632,23 +635,36 @@ def kb_trucks():
         [InlineKeyboardButton("🗑️ Clear All Trucks",callback_data="clear_trucks")],
         [InlineKeyboardButton("⬅️ Back",callback_data="back_main")]])
 
+NAV_CANCEL = InlineKeyboardButton("❌ Cancel", callback_data="tc_cancel")
+
+def nav_row(back_to):
+    return [InlineKeyboardButton("🔙 Back", callback_data=f"tb_{back_to}"), NAV_CANCEL]
+
+def kb_save_trip():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Confirm & Save", callback_data="tc_save")],
+        nav_row("volume")])
+
 def kb_grades():
     rows=[]; row=[]
     for i,g in enumerate(get_grades(),1):
         row.append(InlineKeyboardButton(g,callback_data=f"grade_{g}"))
         if i%3==0: rows.append(row); row=[]
     if row: rows.append(row)
+    rows.append(nav_row("job"))
     return InlineKeyboardMarkup(rows)
 
 def kb_volumes():
     vols=["3","4","5","6","7","8","9","10","12"]
     rows=[[InlineKeyboardButton(f"{v} m³",callback_data=f"vol_{v}") for v in vols[i:i+3]] for i in range(0,len(vols),3)]
+    rows.append(nav_row("plate"))
     return InlineKeyboardMarkup(rows)
 
 def kb_confirm():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Yes, correct",callback_data="plate_yes")],
-        [InlineKeyboardButton("🔄 Change truck",callback_data="plate_no")]])
+        [InlineKeyboardButton("🔄 Change truck",callback_data="plate_no")],
+        nav_row("plate")])
 
 def kb_trip_done():
     return InlineKeyboardMarkup([
@@ -662,10 +678,10 @@ def kb_trip_done():
 # ─────────────────────────────────────────────
 ADMIN_CALLBACK_PREFIXES = (
     "add_job", "add_truck", "manage_trucks", "clear_trucks",
-    "complete_job", "cancel_job", "do_complete_", "do_cancel_",
+    "complete_job", "cancel_job", "do_complete_", "do_cancel_", "jobadd_", "truckadd_",
     "delete_reports_menu", "delask_", "deldo_",
 )
-TRIP_CALLBACK_PREFIXES = ("log_trip", "tj_", "grade_", "tp_", "plate_", "vol_")
+TRIP_CALLBACK_PREFIXES = ("log_trip", "tj_", "grade_", "tp_", "plate_", "vol_", "tb_", "tc_")
 
 async def authorization_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -788,12 +804,21 @@ async def cb_clear_trucks_do(update: Update, context: ContextTypes.DEFAULT_TYPE)
             [InlineKeyboardButton("🚛 Manage Trucks",callback_data="manage_trucks")],
             [InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
 
+def _kb_add_confirm(prefix):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Confirm", callback_data=f"{prefix}_yes")],
+        [InlineKeyboardButton("🔙 Back (edit)", callback_data=f"{prefix}_edit"),
+         InlineKeyboardButton("❌ Cancel", callback_data=f"{prefix}_no")]])
+
+def _kb_add_cancel(prefix):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"{prefix}_no")]])
+
 async def conv_truck_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q=update.callback_query; await q.answer()
     if not is_admin(q.from_user.id):
         await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back())
         return ConversationHandler.END
-    await q.message.reply_text("🚛 Enter truck plate number:")
+    await q.message.reply_text("🚛 Enter truck plate number:", reply_markup=_kb_add_cancel("truckadd"))
     return ASK_NEW_TRUCK
 
 async def conv_truck_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -801,9 +826,27 @@ async def conv_truck_save(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
         return ConversationHandler.END
     plate=update.message.text.strip().upper()
+    context.user_data["new_truck"]=plate
+    await update.message.reply_text(f"🚛 *Add this truck?*\n\n`{plate}`", parse_mode="Markdown",
+        reply_markup=_kb_add_confirm("truckadd"))
+    return CONFIRM_NEW_TRUCK
+
+async def conv_truck_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q=update.callback_query; await q.answer()
+    choice=q.data.replace("truckadd_","")
+    if choice=="edit":
+        await q.message.reply_text("🚛 Enter truck plate number:", reply_markup=_kb_add_cancel("truckadd"))
+        return ASK_NEW_TRUCK
+    plate=context.user_data.pop("new_truck",None)
+    if choice!="yes" or not plate:
+        await q.message.reply_text("❌ Truck not added.", reply_markup=kb_back())
+        return ConversationHandler.END
+    if not is_admin(q.from_user.id):
+        await q.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
+        return ConversationHandler.END
     ok=add_truck(plate)
     msg=f"✅ Truck `{plate}` added!" if ok else f"⚠️ `{plate}` already exists."
-    await update.message.reply_text(msg,parse_mode="Markdown",
+    await q.message.reply_text(msg,parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("➕ Add Another",callback_data="add_truck")],
             [InlineKeyboardButton("🚛 Manage Trucks",callback_data="manage_trucks")],
@@ -819,7 +862,7 @@ async def conv_job_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not is_admin(q.from_user.id):
         await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back())
         return ConversationHandler.END
-    await q.message.reply_text("🆕 Enter job site name:")
+    await q.message.reply_text("🆕 Enter job site name:", reply_markup=_kb_add_cancel("jobadd"))
     return ASK_NEW_JOB_NAME
 
 async def conv_job_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -827,8 +870,30 @@ async def conv_job_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         await update.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
         return ConversationHandler.END
     name=update.message.text.strip()
+    if not name:
+        await update.message.reply_text("🆕 Enter job site name:", reply_markup=_kb_add_cancel("jobadd"))
+        return ASK_NEW_JOB_NAME
+    context.user_data["new_job_name"]=name
+    await update.message.reply_text(
+        f"🆕 *Add this job?*\n\n🏗️ `{name}`\n📅 Start date: `{fmt_day(date.today())}`",
+        parse_mode="Markdown", reply_markup=_kb_add_confirm("jobadd"))
+    return CONFIRM_NEW_JOB
+
+async def conv_job_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q=update.callback_query; await q.answer()
+    choice=q.data.replace("jobadd_","")
+    if choice=="edit":
+        await q.message.reply_text("🆕 Enter job site name:", reply_markup=_kb_add_cancel("jobadd"))
+        return ASK_NEW_JOB_NAME
+    name=context.user_data.pop("new_job_name",None)
+    if choice!="yes" or not name:
+        await q.message.reply_text("❌ Job not added.", reply_markup=kb_back())
+        return ConversationHandler.END
+    if not is_admin(q.from_user.id):
+        await q.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
+        return ConversationHandler.END
     j=add_job(name)
-    await update.message.reply_text(f"✅ *Job added!*\n🏗️ `{job_label(j)}`",parse_mode="Markdown",
+    await q.message.reply_text(f"✅ *Job added!*\n🏗️ `{job_label(j)}`",parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🆕 Add Another",callback_data="add_job")],
             [InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
@@ -973,78 +1038,102 @@ async def cb_excel_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ─────────────────────────────────────────────
 # LOG TRIP  Job→Grade→Truck→Confirm→Volume
 # ─────────────────────────────────────────────
+async def _ask_job(reply, context) -> int:
+    jobs=get_jobs(status="active")
+    if not jobs:
+        await reply("⚠️ No active jobs. Ask admin to add one.", reply_markup=kb_back())
+        return ConversationHandler.END
+    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"tj_{j['id']}")] for j in jobs]
+    kb.append([NAV_CANCEL])
+    await reply("📍 *Step 1/4 — Select Job Site:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+    return ASK_JOB
+
+async def _ask_grade(reply, context) -> int:
+    await reply(f"🧱 *Step 2/4 — Select Concrete Grade:*\nJob: `{context.user_data['job']}`",
+                parse_mode="Markdown", reply_markup=kb_grades())
+    return ASK_GRADE
+
+async def _ask_truck(reply, context) -> int:
+    trucks=get_trucks()
+    kb=[[InlineKeyboardButton(f"🚛 {t['plate']}",callback_data=f"tp_{t['plate']}")] for t in trucks]
+    kb.append([InlineKeyboardButton("✏️ Type manually",callback_data="tp_manual")])
+    kb.append(nav_row("grade"))
+    await reply(f"🚛 *Step 3/4 — Select Truck:*\n"
+                f"Job: `{context.user_data['job']}` | Grade: `{context.user_data['grade']}`",
+                parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+    return ASK_PLATE
+
+async def _ask_plate_ok(reply, context) -> int:
+    await reply(f"⚠️ *Confirm:*\n🏗️ `{context.user_data['job']}`\n"
+                f"🧱 `{context.user_data['grade']}`\n🚛 `{context.user_data['plate']}`\n\nCorrect?",
+                parse_mode="Markdown", reply_markup=kb_confirm())
+    return CONFIRM_TRIP
+
+async def _ask_volume(reply, context) -> int:
+    await reply(f"📦 *Step 4/4 — Volume (m³):*\n"
+                f"🏗️ `{context.user_data['job']}` | 🧱 `{context.user_data['grade']}` | 🚛 `{context.user_data['plate']}`\n\n"
+                "Tap a volume below, or *type the number and press send* (e.g. 7.5).",
+                parse_mode="Markdown", reply_markup=kb_volumes())
+    return ASK_VOLUME
+
 async def conv_trip_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q=update.callback_query; uid=q.from_user.id; await q.answer()
     if not get_role(uid):
         await q.edit_message_text("🚫 Access denied."); return ConversationHandler.END
-    jobs=get_jobs(status="active")
-    if not jobs:
-        await q.message.reply_text("⚠️ No active jobs. Ask admin to add one.",
-            reply_markup=kb_back()); return ConversationHandler.END
-    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"tj_{j['id']}")] for j in jobs]
-    await q.message.reply_text("📍 *Step 1/4 — Select Job Site:*",
-        parse_mode="Markdown",reply_markup=InlineKeyboardMarkup(kb))
-    return ASK_JOB
+    context.user_data.clear()
+    return await _ask_job(q.message.reply_text, context)
 
 async def conv_trip_job(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q=update.callback_query; await q.answer()
     jid=int(q.data.replace("tj_",""))
     j=get_job(jid)
+    if not j or j.get("status") != "active":
+        await q.message.reply_text("⚠️ That job is no longer active."); return await _ask_job(q.message.reply_text, context)
     context.user_data["job"]=job_label(j); context.user_data["job_name"]=j["name"]; context.user_data["job_id"]=j["id"]
-    await q.message.reply_text(
-        f"🧱 *Step 2/4 — Select Concrete Grade:*\nJob: `{job_label(j)}`",
-        parse_mode="Markdown",reply_markup=kb_grades())
-    return ASK_GRADE
+    return await _ask_grade(q.message.reply_text, context)
 
 async def conv_trip_grade(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q=update.callback_query; await q.answer()
-    grade=q.data.replace("grade_",""); context.user_data["grade"]=grade
-    trucks=get_trucks()
-    kb=[[InlineKeyboardButton(f"🚛 {t['plate']}",callback_data=f"tp_{t['plate']}")] for t in trucks]
-    kb.append([InlineKeyboardButton("✏️ Type manually",callback_data="tp_manual")])
-    await q.message.reply_text(
-        f"🚛 *Step 3/4 — Select Truck:*\n"
-        f"Job: `{context.user_data['job']}` | Grade: `{grade}`",
-        parse_mode="Markdown",reply_markup=InlineKeyboardMarkup(kb))
-    return ASK_PLATE
+    context.user_data["grade"]=q.data.replace("grade_","")
+    return await _ask_truck(q.message.reply_text, context)
 
 async def conv_trip_plate_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q=update.callback_query; plate=q.data.replace("tp_",""); await q.answer()
     if plate=="manual":
-        await q.message.reply_text("✏️ Type the truck plate:"); return ASK_PLATE_MANUAL
+        await q.message.reply_text("✏️ Type the truck plate:",
+            reply_markup=InlineKeyboardMarkup([nav_row("plate")]))
+        return ASK_PLATE_MANUAL
     context.user_data["plate"]=plate
-    await q.message.reply_text(
-        f"⚠️ *Confirm:*\n🏗️ `{context.user_data['job']}`\n"
-        f"🧱 `{context.user_data['grade']}`\n🚛 `{plate}`\n\nCorrect?",
-        parse_mode="Markdown",reply_markup=kb_confirm())
-    return CONFIRM_TRIP
+    return await _ask_plate_ok(q.message.reply_text, context)
 
 async def conv_trip_plate_manual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if get_role(update.effective_user.id) not in ("admin", "operator"):
         await update.message.reply_text("🚫 Trip entry permission was removed. This operation was cancelled.")
         return ConversationHandler.END
-    plate=update.message.text.strip().upper(); context.user_data["plate"]=plate
-    await update.message.reply_text(
-        f"⚠️ *Confirm:*\n🏗️ `{context.user_data['job']}`\n"
-        f"🧱 `{context.user_data['grade']}`\n🚛 `{plate}`\n\nCorrect?",
-        parse_mode="Markdown",reply_markup=kb_confirm())
-    return CONFIRM_TRIP
+    context.user_data["plate"]=update.message.text.strip().upper()
+    return await _ask_plate_ok(update.message.reply_text, context)
 
 async def conv_trip_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q=update.callback_query; await q.answer()
     if q.data=="plate_no":
-        trucks=get_trucks()
-        kb=[[InlineKeyboardButton(f"🚛 {t['plate']}",callback_data=f"tp_{t['plate']}")] for t in trucks]
-        kb.append([InlineKeyboardButton("✏️ Type manually",callback_data="tp_manual")])
-        await q.message.reply_text("🚛 *Select Truck:*",
-            parse_mode="Markdown",reply_markup=InlineKeyboardMarkup(kb))
-        return ASK_PLATE
-    await q.message.reply_text(
-        f"📦 *Step 4/4 — Volume (m³):*\n"
-        f"🏗️ `{context.user_data['job']}` | 🧱 `{context.user_data['grade']}` | 🚛 `{context.user_data['plate']}`\n\n"
-        "Tap a volume below, or *type the number and press send* (e.g. 7.5).",
-        parse_mode="Markdown", reply_markup=kb_volumes())
-    return ASK_VOLUME
+        return await _ask_truck(q.message.reply_text, context)
+    return await _ask_volume(q.message.reply_text, context)
+
+async def conv_trip_nav(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """🔙 Back and ❌ Cancel buttons anywhere in the trip flow."""
+    q=update.callback_query; await q.answer()
+    reply=q.message.reply_text
+    target=q.data
+    needed={"tb_grade":["job"],"tb_plate":["job","grade"],"tb_volume":["job","grade","plate"]}
+    if target=="tc_cancel" or any(k not in context.user_data for k in needed.get(target,[])):
+        context.user_data.clear()
+        await reply("❌ Trip cancelled. Nothing was saved.", reply_markup=kb_back())
+        return ConversationHandler.END
+    if target=="tb_job":    return await _ask_job(reply, context)
+    if target=="tb_grade":  return await _ask_grade(reply, context)
+    if target=="tb_plate":  return await _ask_truck(reply, context)
+    if target=="tb_volume": return await _ask_volume(reply, context)
+    return ConversationHandler.END
 
 async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q = update.callback_query
@@ -1052,11 +1141,9 @@ async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await q.answer()
         reply = q.message.reply_text
         raw = q.data.replace("vol_", "")
-        source_id = q.message.message_id  # one save per volume prompt, even if tapped twice
     else:
         reply = update.message.reply_text
         raw = update.message.text.strip().replace(",", ".")
-        source_id = update.message.message_id
     if get_role(update.effective_user.id) not in ("admin", "operator"):
         await reply("🚫 Trip entry permission was removed. This operation was cancelled.")
         context.user_data.clear()
@@ -1070,26 +1157,45 @@ async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except ValueError:
         await reply("❌ Enter a valid positive number (e.g. 7.5)", reply_markup=kb_volumes())
         return ASK_VOLUME
-    job=context.user_data["job"]; grade=context.user_data["grade"]; plate=context.user_data["plate"]
+    context.user_data["vol"]=vol
+    ud=context.user_data
+    await reply(
+        f"📋 *Confirm Trip*\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏗️ Job: `{ud['job']}`\n🧱 Grade: `{ud['grade']}`\n🚛 Truck: `{ud['plate']}`\n"
+        f"📦 Volume: `{vol:g} m³`\n📅 Date: `{fmt_day(date.today())}`\n━━━━━━━━━━━━━━━━━━━━\n"
+        "Save this trip? Materials will be deducted from stock.",
+        parse_mode="Markdown", reply_markup=kb_save_trip())
+    return CONFIRM_SAVE
+
+async def conv_trip_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query; await q.answer()
+    reply = q.message.reply_text
+    ud = context.user_data
+    if get_role(update.effective_user.id) not in ("admin", "operator"):
+        await reply("🚫 Trip entry permission was removed. This operation was cancelled.")
+        ud.clear(); return ConversationHandler.END
+    if not all(k in ud for k in ("job", "grade", "plate", "vol")):
+        await reply("⚠️ This trip was interrupted. Please tap Log Trip and start again.", reply_markup=kb_back())
+        return ConversationHandler.END
+    job=ud["job"]; grade=ud["grade"]; plate=ud["plate"]; vol=ud["vol"]
     log.warning(f"Trip submit: user={update.effective_user.id} job={job} grade={grade} plate={plate} vol={vol}")
     try:
+        # The confirm message ID makes a double tap save only one trip.
         trip_id = await asyncio.to_thread(
-            save_trip, update.effective_user.id, context.user_data.get("job_name", job), grade, plate, vol, source_id,
-            context.user_data.get("job_id"), job)
+            save_trip, update.effective_user.id, ud.get("job_name", job), grade, plate, vol,
+            q.message.message_id, ud.get("job_id"), job)
         log.warning(f"Trip saved: id={trip_id}")
     except Exception as exc:
         log.exception("Trip save / material deduction failed")
         await reply(
-            f"❌ Trip was not saved. No materials were deducted.\n\n{exc}\n\n"
-            "Please resolve the issue and submit the volume again.",
-            reply_markup=kb_back()
-        )
-        return ASK_VOLUME
-    context.user_data.clear()
+            f"❌ Trip was not saved. No materials were deducted.\n\n{exc}",
+            reply_markup=kb_save_trip())
+        return CONFIRM_SAVE
+    ud.clear()
     await reply(
         f"✅ *Trip Saved!*\n"
         f"📍 `{job}`\n"
-        f"🧱 `{grade}`  🚛 `{plate}`  📦 `{vol} m³`\n"
+        f"🧱 `{grade}`  🚛 `{plate}`  📦 `{vol:g} m³`\n"
         f"🕐 `{datetime.now().strftime('%H:%M')}, {fmt_day(date.today())}`",
         parse_mode="Markdown",reply_markup=kb_trip_done())
     return ConversationHandler.END
@@ -1233,14 +1339,16 @@ def main():
 
     add_job_conv=ConversationHandler(
         entry_points=[CallbackQueryHandler(conv_job_start,pattern="^add_job$")],
-        states={ASK_NEW_JOB_NAME:[MessageHandler(filters.TEXT&~filters.COMMAND,conv_job_save)]},
-        fallbacks=[CommandHandler("cancel",conv_cancel)],
+        states={ASK_NEW_JOB_NAME:[MessageHandler(filters.TEXT&~filters.COMMAND,conv_job_save)],
+                CONFIRM_NEW_JOB:[CallbackQueryHandler(conv_job_confirm,pattern="^jobadd_(yes|edit|no)$")]},
+        fallbacks=[CallbackQueryHandler(conv_job_confirm,pattern="^jobadd_no$"),CommandHandler("cancel",conv_cancel)],
         allow_reentry=True,
     )
     add_truck_conv=ConversationHandler(
         entry_points=[CallbackQueryHandler(conv_truck_start,pattern="^add_truck$")],
-        states={ASK_NEW_TRUCK:[MessageHandler(filters.TEXT&~filters.COMMAND,conv_truck_save)]},
-        fallbacks=[CommandHandler("cancel",conv_cancel)],
+        states={ASK_NEW_TRUCK:[MessageHandler(filters.TEXT&~filters.COMMAND,conv_truck_save)],
+                CONFIRM_NEW_TRUCK:[CallbackQueryHandler(conv_truck_confirm,pattern="^truckadd_(yes|edit|no)$")]},
+        fallbacks=[CallbackQueryHandler(conv_truck_confirm,pattern="^truckadd_no$"),CommandHandler("cancel",conv_cancel)],
         allow_reentry=True,
     )
     log_trip_conv=ConversationHandler(
@@ -1253,8 +1361,10 @@ def main():
             CONFIRM_TRIP:     [CallbackQueryHandler(conv_trip_confirm,     pattern="^plate_(yes|no)$")],
             ASK_VOLUME:       [MessageHandler(filters.TEXT&~filters.COMMAND,conv_trip_volume),
                                CallbackQueryHandler(conv_trip_volume, pattern="^vol_")],
+            CONFIRM_SAVE:     [CallbackQueryHandler(conv_trip_save,        pattern="^tc_save$")],
         },
-        fallbacks=[CommandHandler("cancel",conv_cancel)],
+        fallbacks=[CallbackQueryHandler(conv_trip_nav, pattern="^(tb_(job|grade|plate|volume)|tc_cancel)$"),
+                   CommandHandler("cancel",conv_cancel)],
         allow_reentry=True,
     )
 
