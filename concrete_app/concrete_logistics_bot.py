@@ -11,7 +11,13 @@ from typing import Optional
 import psycopg2, psycopg2.extras, psycopg2.pool, psycopg2.extensions
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, BotCommand
+from telegram.constants import ChatAction
+from telegram.error import BadRequest
+from ui_style import (
+    DIVIDER, PARSE, JOB_YELLOW_IDLE_DAYS, JOB_RED_IDLE_DAYS, btn, cut, error, keyboard, m3, nav_buttons,
+    row, safe, screen, status_dot, subtitle, success, table, timestamp, title,
+)
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     MessageHandler, ContextTypes, ConversationHandler, filters, ApplicationHandlerStop, TypeHandler,
@@ -509,51 +515,6 @@ def plabel(p):
     if p=="weekly": return f"Weekly Report — {fmt_day(a)} to {fmt_day(b)}"
     return f"Monthly Report — {fmt_day(a)} to {fmt_day(b)}"
 
-def text_report(period):
-    trips = fetch_trips(period)
-    if not trips: return f"📋 *{plabel(period)}*\n\n_No trips recorded._"
-    jobs:dict={}; trucks:dict={}; grades:dict={}
-    for t in trips:
-        j=trip_job_label(t); p=t["truck_plate"]
-        g=t.get("concrete_grade") or "N/A"; v=float(t["volume"])
-        for d,key in [(jobs,j),(trucks,p),(grades,g)]:
-            if key not in d: d[key]=[0.0,0]
-            d[key][0]+=v; d[key][1]+=1
-    tv=sum(x[0] for x in jobs.values())
-    tt=sum(x[1] for x in jobs.values())
-    medals=["🥇","🥈","🥉"]
-    job_grades={}
-    for t in trips:
-        j2=trip_job_label(t); g2=t.get("concrete_grade") or "N/A"; v2=float(t["volume"])
-        if j2 not in job_grades: job_grades[j2]={}
-        if g2 not in job_grades[j2]: job_grades[j2][g2]=[0.0,0]
-        job_grades[j2][g2][0]+=v2; job_grades[j2][g2][1]+=1
-    job_lines=[]
-    for i,(n,d) in enumerate(sorted(jobs.items(),key=lambda x:-x[1][0])[:5]):
-        line=f"  {i+1}. *{n}*: *{d[0]:.1f} m³* ({d[1]} trips)"
-        gbd=job_grades.get(n,{})
-        if gbd:
-            gp=" | ".join(f"{g}: {gd[0]:.1f} m³" for g,gd in sorted(gbd.items(),key=lambda x:-x[1][0]))
-            line+=f"\n      🧱 {gp}"
-        job_lines.append(line)
-    jl="\n".join(job_lines)
-    gl="\n".join(f"  🧱 {g}: *{d[0]:.1f} m³* ({d[1]} trips)"
-                 for g,d in sorted(grades.items(),key=lambda x:-x[1][0]))
-    tl="\n".join(f"  {medals[i] if i<3 else '▪️'} {pl}: *{d[0]:.1f} m³* ({d[1]} trips)"
-                 for i,(pl,d) in enumerate(sorted(trucks.items(),key=lambda x:-x[1][0])))
-    days:dict={}
-    for t in trips:
-        d=fmt_day(t["logged_at"])
-        if d not in days: days[d]=[0.0,0]
-        days[d][0]+=float(t["volume"]); days[d][1]+=1
-    dl="\n".join(f"  📅 {d}: *{x[0]:.1f} m³* ({x[1]} trips)" for d,x in days.items())
-    return (f"📋 *{plabel(period)}*\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"🏗️ *Jobs*\n{jl}\n  ───────\n  *{tv:.1f} m³ | {tt} trips*\n\n"
-            f"📅 *By Date*\n{dl}\n\n"
-            f"🧱 *Concrete Grades*\n{gl}\n\n"
-            f"🚛 *Trucks*\n{tl}\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n_Generated {datetime.now().strftime('%H:%M %d %b %Y')}_")
-
 def excel_report(period):
     trips = fetch_trips(period)
     wb = openpyxl.Workbook()
@@ -606,71 +567,125 @@ def excel_report(period):
 
 
 # ─────────────────────────────────────────────
+# UI HELPERS (CoBuilt style guide — see ui_style.py)
+# ─────────────────────────────────────────────
+ROLE_NAMES = {"admin": "Admin", "operator": "Operator", "management": "Management", "storekeeper": "Storekeeper"}
+
+async def ack(update, text=None, alert=False):
+    """Always answer a button press so it stops loading."""
+    q = update.callback_query
+    if q:
+        try:
+            await q.answer(text, show_alert=alert)
+        except Exception:
+            pass
+
+async def show(update, text, rows=None):
+    """Edit the current message for button presses; send a new one for typed input."""
+    markup = keyboard(rows) if isinstance(rows, list) else rows
+    q = update.callback_query
+    if q and q.message:
+        try:
+            await q.edit_message_text(text, parse_mode=PARSE, reply_markup=markup,
+                                      disable_web_page_preview=True)
+            return
+        except BadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            log.warning(f"edit failed, sending new message: {e}")
+        await q.message.reply_text(text, parse_mode=PARSE, reply_markup=markup,
+                                   disable_web_page_preview=True)
+        return
+    await update.effective_message.reply_text(text, parse_mode=PARSE, reply_markup=markup,
+                                              disable_web_page_preview=True)
+
+async def typing(update, context, action=ChatAction.TYPING):
+    try:
+        await context.bot.send_chat_action(update.effective_chat.id, action)
+    except Exception:
+        pass
+
+def short_job(j_or_t, width=13):
+    jid = j_or_t.get("job_id") if "job_id" in j_or_t else j_or_t.get("id")
+    name = j_or_t.get("job_name") if "job_name" in j_or_t else j_or_t.get("name")
+    return cut(f"#{jid} {name}" if jid else name, width)
+
+def job_button(j, prefix):
+    return btn(f"📍 #{j['id']} {cut(j['name'], 16)}", f"{prefix}_{j['id']}")
+
+def job_head(j):
+    """Two short lines naming a job: name, then ID + start date."""
+    return (f"📍 <b>{safe(cut(j['name'], 26))}</b>\n"
+            f"<code>#{j['id']}</code> · started {fmt_day(j.get('created_at'))}")
+
+def job_level(summary):
+    last = summary.get("last_trip")
+    if not last:
+        return "red"
+    idle = (datetime.now(last.tzinfo) - last).days if last.tzinfo else (datetime.now() - last).days
+    if idle >= JOB_RED_IDLE_DAYS:
+        return "red"
+    if idle >= JOB_YELLOW_IDLE_DAYS:
+        return "yellow"
+    return "green"
+
+
+# ─────────────────────────────────────────────
 # KEYBOARDS
 # ─────────────────────────────────────────────
+def home_rows():
+    return [[btn("🏠 Home", "back_main")]]
+
 def kb_back():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back",callback_data="back_main")]])
+    return keyboard(nav_buttons())
 
 def kb_main(uid):
     role=get_role(uid)
-    admin=role == "admin"; kb=[]
-    if admin:
-        kb+=[[InlineKeyboardButton("🆕 Add Job",callback_data="add_job")],
-             [InlineKeyboardButton("🚛 Manage Trucks",callback_data="manage_trucks")]]
+    admin=role == "admin"; rows=[]
     if role in ("admin", "operator"):
-        kb+=[[InlineKeyboardButton("➕ Log New Trip",callback_data="log_trip")]]
-    kb+=[[InlineKeyboardButton("🏗️ Job Status",callback_data="job_status")],
-         [InlineKeyboardButton("📊 View Reports",callback_data="menu_reports")],
-         [InlineKeyboardButton("📥 Export Excel",callback_data="menu_export")]]
+        rows.append([btn("🚛 Log Trip","log_trip"), btn("🏗️ Job Status","job_status")])
+    else:
+        rows.append([btn("🏗️ Job Status","job_status")])
+    rows.append([btn("📊 Reports","menu_reports"), btn("📊 Excel Export","menu_export")])
     if admin:
+        rows.append([btn("📍 Add Job","add_job"), btn("🚛 Trucks","manage_trucks")])
+        rows.append([btn("✅ Complete Job","complete_job"), btn("❌ Cancel Job","cancel_job")])
         if not CEMENT_INTEGRATION_ENABLED:
-            kb+=[[InlineKeyboardButton("🗑️ Delete Reports",callback_data="delete_reports_menu")]]
-        kb+=[[InlineKeyboardButton("✅ Complete Job",callback_data="complete_job")],
-             [InlineKeyboardButton("❌ Cancel Job",callback_data="cancel_job")]]
-    return InlineKeyboardMarkup(kb)
+            rows.append([btn("❌ Delete Trips","delete_reports_menu")])
+    return keyboard(rows)
 
-def kb_trucks():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Add Truck",callback_data="add_truck")],
-        [InlineKeyboardButton("🗑️ Clear All Trucks",callback_data="clear_trucks")],
-        [InlineKeyboardButton("⬅️ Back",callback_data="back_main")]])
+def main_menu_text(user, role, note=None):
+    body = (f"Signed in as <b>{safe(cut(user.first_name, 18))}</b>\n"
+            f"<i>Role: {ROLE_NAMES.get(role, safe(role).title())}</i>")
+    if note:
+        body = f"{note}\n\n{body}"
+    return screen(title("🏗️", "Concrete Logistics"), "CoBuilt trips, jobs & reports", body)
 
-NAV_CANCEL = InlineKeyboardButton("❌ Cancel", callback_data="tc_cancel")
-
-def nav_row(back_to):
-    return [InlineKeyboardButton("🔙 Back", callback_data=f"tb_{back_to}"), NAV_CANCEL]
-
-def kb_save_trip():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Confirm & Save", callback_data="tc_save")],
-        nav_row("volume")])
+def trip_nav(back_to):
+    """Trip steps: ⬅️ Back goes one step back, 🏠 Home leaves the trip."""
+    return [btn("⬅️ Back", f"tb_{back_to}"), btn("🏠 Home", "tc_cancel")]
 
 def kb_grades():
-    rows=[]; row=[]
-    for i,g in enumerate(get_grades(),1):
-        row.append(InlineKeyboardButton(g,callback_data=f"grade_{g}"))
-        if i%3==0: rows.append(row); row=[]
-    if row: rows.append(row)
-    rows.append(nav_row("job"))
-    return InlineKeyboardMarkup(rows)
+    grades = get_grades()
+    rows = [[btn(f"🏗️ {g}", f"grade_{g}") for g in grades[i:i+3]] for i in range(0, len(grades), 3)]
+    rows.append(trip_nav("job"))
+    return keyboard(rows)
 
 def kb_volumes():
     vols=["3","4","5","6","7","8","9","10","12"]
-    rows=[[InlineKeyboardButton(f"{v} m³",callback_data=f"vol_{v}") for v in vols[i:i+3]] for i in range(0,len(vols),3)]
-    rows.append(nav_row("plate"))
-    return InlineKeyboardMarkup(rows)
+    rows=[[btn(f"{v} m³",f"vol_{v}") for v in vols[i:i+3]] for i in range(0,len(vols),3)]
+    rows.append(trip_nav("plate"))
+    return keyboard(rows)
 
 def kb_confirm():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Yes, correct",callback_data="plate_yes")],
-        [InlineKeyboardButton("🔄 Change truck",callback_data="plate_no")],
-        nav_row("plate")])
+    return keyboard([[btn("✅ Correct","plate_yes"), btn("🚛 Change","plate_no")],
+                     trip_nav("plate")])
+
+def kb_save_trip():
+    return keyboard([[btn("✅ Save Trip","tc_save")], trip_nav("volume")])
 
 def kb_trip_done():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Log Another Trip",callback_data="log_trip")],
-        [InlineKeyboardButton("📊 View Reports",callback_data="menu_reports")],
-        [InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]])
+    return keyboard(nav_buttons(btn("🚛 New Trip","log_trip"), btn("📊 Reports","menu_reports")))
 
 
 # ─────────────────────────────────────────────
@@ -693,23 +708,26 @@ async def authorization_gate(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 f"{(update.callback_query.data if update.callback_query else (msg.text if msg and msg.text else ''))[:40]!r}")
     if role is None:
         if update.callback_query:
-            await update.callback_query.answer("Access denied. Contact a Cement administrator.", show_alert=True)
+            await ack(update, "No access. Ask a Stock bot admin to add you.", alert=True)
         elif update.effective_message:
-            await update.effective_message.reply_text("🚫 Access denied. Your active Cement Stock account is required.")
+            await update.effective_message.reply_text(
+                error("No access", "Ask a Stock bot admin to add you."), parse_mode=PARSE)
         raise ApplicationHandlerStop
     query = update.callback_query
     if role == "storekeeper":
         if query:
-            await query.answer("Concrete Logistics access is not assigned to the Storekeeper role.", show_alert=True)
+            await ack(update, "Storekeepers use the Stock bot, not this one.", alert=True)
         elif update.effective_message:
-            await update.effective_message.reply_text("🚫 Concrete Logistics access is not assigned to the Storekeeper role.")
+            await update.effective_message.reply_text(
+                error("Not for storekeepers", "Please use the Stock bot."), parse_mode=PARSE)
         raise ApplicationHandlerStop
     if query and query.data and query.data.startswith(ADMIN_CALLBACK_PREFIXES) and role != "admin":
-        await query.answer("Admin access required.", show_alert=True)
+        await ack(update, "Admins only.", alert=True)
         raise ApplicationHandlerStop
     if query and query.data and query.data.startswith(TRIP_CALLBACK_PREFIXES) and role not in ("admin", "operator"):
-        await query.answer("Only Admins and Operators can submit Concrete trips.", show_alert=True)
+        await ack(update, "Only Admins and Operators log trips.", alert=True)
         raise ApplicationHandlerStop
+
 
 # ─────────────────────────────────────────────
 # HANDLERS — /start & navigation
@@ -718,139 +736,146 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u=update.effective_user
     role=get_role(u.id)
     if not role:
-        await update.message.reply_text(
-            "🚫 Access denied. Ask a Cement Stock administrator to register or reactivate your account."
-        )
+        await update.message.reply_text(error("No access", "Ask a Stock bot admin to add you."), parse_mode=PARSE)
         return
-    lbl="👑 Admin" if role=="admin" else "👷 Authorized User"
+    await update.message.reply_text(main_menu_text(u, role), parse_mode=PARSE, reply_markup=kb_main(u.id))
+
+async def cmd_cancel_global(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    u=update.effective_user; role=get_role(u.id)
     await update.message.reply_text(
-        f"🏗️ *Concrete Logistics*\\n_{lbl}_\\n\\nWelcome, {u.first_name}!",
-        parse_mode="Markdown",reply_markup=kb_main(u.id))
+        main_menu_text(u, role, "❌ <b>Cancelled</b>\n<i>Nothing was saved.</i>"),
+        parse_mode=PARSE, reply_markup=kb_main(u.id))
 
 async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    uid=q.from_user.id; role=get_role(uid)
-    if not role: await q.edit_message_text("🚫 Access denied."); return
-    lbl="👑 Admin" if role=="admin" else "👷 Worker"
-    await q.edit_message_text(
-        f"🏗️ *Concrete Logistics*\n_{lbl}_\n\nWhat would you like to do?",
-        parse_mode="Markdown",reply_markup=kb_main(uid))
+    await ack(update)
+    q=update.callback_query; uid=q.from_user.id; role=get_role(uid)
+    if not role:
+        await show(update, error("No access", "Ask a Stock bot admin to add you.")); return
+    await show(update, main_menu_text(q.from_user, role), kb_main(uid))
 
 async def cb_noop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.callback_query.answer()
+    await ack(update)
 
 
 # ─────────────────────────────────────────────
 # JOB STATUS
 # ─────────────────────────────────────────────
 async def cb_job_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
+    await ack(update)
+    q=update.callback_query
     if not get_role(q.from_user.id):
-        await q.edit_message_text("🚫 Access denied.",reply_markup=kb_back()); return
+        await show(update, error("No access", "Ask a Stock bot admin to add you.")); return
+    await typing(update, context)
     jobs=get_jobs(status="active")
+    nav=nav_buttons(btn("🔄 Refresh","job_status"))
     if not jobs:
-        await q.edit_message_text("🏗️ *Job Status*\n\n_No active jobs._",
-            parse_mode="Markdown",reply_markup=kb_back()); return
-    lines=[]
+        await show(update, screen(title("🏗️","Active Jobs"), "No active jobs",
+                                  "💡 <i>Admins add jobs with\n📍 Add Job.</i>", stamp=True), nav)
+        return
+    blocks=[]
     for j in jobs:
         s=job_summary(j["id"]); bd=grade_breakdown(j["id"])
-        block=(f"🟢 *{job_label(j)}*\n"
-               f"   📦 *{float(s['vol']):.1f} m³* | *{s['trips']} trips*")
+        dot=status_dot(job_level(s))
+        rows=[row(dot.strip() or None, f"{'Volume':<9}{m3(s['vol']):>15}"),
+              row(None, f"{'Trips':<9}{s['trips']:>15}")]
         if s.get("last_trip"):
-            block+=f"\n   📅 Trips: {fmt_day(s['first_trip'])} → {fmt_day(s['last_trip'])}"
-        if bd:
-            block+="\n   🧱 *Grades:*\n"+"\n".join(
-                f"      ▪️ {r['concrete_grade']}: *{float(r['vol']):.1f} m³* ({r['trips']} trips)"
-                for r in bd)
-        lines.append(block)
-    await q.edit_message_text(
-        f"🏗️ *Active Job Sites* — {fmt_day(date.today())}\n━━━━━━━━━━━━━━━━━━━━\n\n"+"\n\n".join(lines),
-        parse_mode="Markdown",reply_markup=kb_back())
+            rows.append(row(None, f"{'Last trip':<9}{fmt_day(s['last_trip']):>15}"))
+        for r in bd:
+            rows.append(row(None, f"{cut(r['concrete_grade'],9):<9}{m3(r['vol']):>15}"))
+        blocks.append(job_head(j) + "\n" + table(rows))
+    legend=(f"🟢 trip in last {JOB_YELLOW_IDLE_DAYS} days\n"
+            f"🟡 idle {JOB_YELLOW_IDLE_DAYS}+ days\n🔴 idle {JOB_RED_IDLE_DAYS}+ days or no trips")
+    await show(update, screen(title("🏗️","Active Jobs"), f"{len(jobs)} site(s) in progress",
+                              "\n\n".join(blocks) + f"\n\n<blockquote expandable>{legend}</blockquote>",
+                              stamp=True), nav)
 
 
 # ─────────────────────────────────────────────
 # MANAGE TRUCKS
 # ─────────────────────────────────────────────
-async def cb_manage_trucks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id):
-        await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back()); return
+async def _trucks_screen(update, note=None):
     trucks=get_trucks()
-    txt=("🚛 *Registered Trucks*\n━━━━━━━━━━━━━━━━━━━━\n\n"+
-         "\n".join(f"🚛 {t['plate']}" for t in trucks)
-         if trucks else "🚛 *Trucks*\n\n_No trucks yet._")
-    await q.edit_message_text(txt,parse_mode="Markdown",reply_markup=kb_trucks())
+    if trucks:
+        body=table(row("🚛", t["plate"]) for t in trucks)
+        sub=f"{len(trucks)} registered"
+    else:
+        body="💡 <i>Add your first truck below.</i>"; sub="No trucks yet"
+    if note: body=f"{note}\n\n{body}"
+    extra=[btn("🚛 Add Truck","add_truck")]
+    if trucks: extra.append(btn("❌ Clear All","clear_trucks"))
+    await show(update, screen(title("🚛","Trucks"), sub, body, stamp=True), nav_buttons(*extra))
+
+async def cb_manage_trucks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_admin(update.callback_query.from_user.id):
+        await show(update, error("Admins only", "Ask an admin to do this."), nav_buttons()); return
+    await _trucks_screen(update)
 
 async def cb_clear_trucks_ask(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
+    await ack(update)
+    if not is_admin(update.callback_query.from_user.id): return
     trucks=get_trucks()
     if not trucks:
-        await q.edit_message_text("No trucks to clear.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back",callback_data="manage_trucks")]])); return
-    await q.edit_message_text(
-        f"⚠️ *Clear all {len(trucks)} trucks?*\n\n"+"\n".join(f"🚛 {t['plate']}" for t in trucks),
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Yes, clear all",callback_data="clear_trucks_yes")],
-            [InlineKeyboardButton("❌ Cancel",callback_data="manage_trucks")]]))
+        await _trucks_screen(update); return
+    await show(update, screen(title("⚠️","Clear All Trucks?"), f"{len(trucks)} trucks will be removed",
+                              table(row("🚛", t["plate"]) for t in trucks)),
+               [[btn("✅ Confirm","clear_trucks_yes"), btn("❌ Cancel","manage_trucks")]]
+               + nav_buttons(back="manage_trucks"))
 
 async def cb_clear_trucks_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
+    await ack(update)
+    if not is_admin(update.callback_query.from_user.id): return
+    n=len(get_trucks())
     clear_trucks()
-    await q.edit_message_text("🗑️ All trucks cleared.",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🚛 Manage Trucks",callback_data="manage_trucks")],
-            [InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
+    await _trucks_screen(update, success(f"{n} trucks removed."))
 
-def _kb_add_confirm(prefix):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Confirm", callback_data=f"{prefix}_yes")],
-        [InlineKeyboardButton("🔙 Back (edit)", callback_data=f"{prefix}_edit"),
-         InlineKeyboardButton("❌ Cancel", callback_data=f"{prefix}_no")]])
+def _kb_add_confirm(prefix, back):
+    return keyboard([[btn("✅ Confirm", f"{prefix}_yes"), btn("❌ Cancel", f"{prefix}_no")],
+                     [btn("⬅️ Back", f"{prefix}_edit"), btn("🏠 Home", f"{prefix}_home")]])
 
-def _kb_add_cancel(prefix):
-    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"{prefix}_no")]])
+def _kb_add_prompt(prefix):
+    return keyboard([[btn("⬅️ Back", f"{prefix}_no"), btn("🏠 Home", f"{prefix}_home")]])
 
 async def conv_truck_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id):
-        await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back())
+    await ack(update)
+    if not is_admin(update.callback_query.from_user.id):
+        await show(update, error("Admins only", "Ask an admin to do this."), nav_buttons())
         return ConversationHandler.END
-    await q.message.reply_text("🚛 Enter truck plate number:", reply_markup=_kb_add_cancel("truckadd"))
+    await show(update, screen(title("🚛","Add Truck"), "Type the plate number below"), _kb_add_prompt("truckadd"))
     return ASK_NEW_TRUCK
 
 async def conv_truck_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
+        await update.message.reply_text(error("Admin access removed", "This step was cancelled."), parse_mode=PARSE)
         return ConversationHandler.END
     plate=update.message.text.strip().upper()
     context.user_data["new_truck"]=plate
-    await update.message.reply_text(f"🚛 *Add this truck?*\n\n`{plate}`", parse_mode="Markdown",
-        reply_markup=_kb_add_confirm("truckadd"))
+    await show(update, screen(title("🚛","Add This Truck?"), "Check the plate, then confirm",
+                              f"Plate: <code>{safe(cut(plate, 22))}</code>"),
+               _kb_add_confirm("truckadd", "edit"))
     return CONFIRM_NEW_TRUCK
 
 async def conv_truck_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; await q.answer()
+    await ack(update)
+    q=update.callback_query
     choice=q.data.replace("truckadd_","")
     if choice=="edit":
-        await q.message.reply_text("🚛 Enter truck plate number:", reply_markup=_kb_add_cancel("truckadd"))
+        await show(update, screen(title("🚛","Add Truck"), "Type the plate number below"), _kb_add_prompt("truckadd"))
         return ASK_NEW_TRUCK
     plate=context.user_data.pop("new_truck",None)
+    if choice=="home":
+        await cb_back_main(update, context); return ConversationHandler.END
     if choice!="yes" or not plate:
-        await q.message.reply_text("❌ Truck not added.", reply_markup=kb_back())
+        await _trucks_screen(update, "❌ <b>Not added</b>\n<i>No truck was saved.</i>")
         return ConversationHandler.END
     if not is_admin(q.from_user.id):
-        await q.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
+        await show(update, error("Admin access removed", "This step was cancelled."), nav_buttons())
         return ConversationHandler.END
     ok=add_truck(plate)
-    msg=f"✅ Truck `{plate}` added!" if ok else f"⚠️ `{plate}` already exists."
-    await q.message.reply_text(msg,parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("➕ Add Another",callback_data="add_truck")],
-            [InlineKeyboardButton("🚛 Manage Trucks",callback_data="manage_trucks")],
-            [InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
+    note=(success(f"Truck <code>{safe(plate)}</code> added.") if ok else
+          f"⚠️ <b>Already registered</b>\n<i>Truck {safe(plate)} is in the list.</i>")
+    await _trucks_screen(update, note)
     return ConversationHandler.END
 
 
@@ -858,107 +883,103 @@ async def conv_truck_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ADD JOB
 # ─────────────────────────────────────────────
 async def conv_job_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id):
-        await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back())
+    await ack(update)
+    if not is_admin(update.callback_query.from_user.id):
+        await show(update, error("Admins only", "Ask an admin to do this."), nav_buttons())
         return ConversationHandler.END
-    await q.message.reply_text("🆕 Enter job site name:", reply_markup=_kb_add_cancel("jobadd"))
+    await show(update, screen(title("📍","Add Job"), "Type the site name below"), _kb_add_prompt("jobadd"))
     return ASK_NEW_JOB_NAME
 
 async def conv_job_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
+        await update.message.reply_text(error("Admin access removed", "This step was cancelled."), parse_mode=PARSE)
         return ConversationHandler.END
     name=update.message.text.strip()
     if not name:
-        await update.message.reply_text("🆕 Enter job site name:", reply_markup=_kb_add_cancel("jobadd"))
+        await show(update, screen(title("📍","Add Job"), "Type the site name below"), _kb_add_prompt("jobadd"))
         return ASK_NEW_JOB_NAME
     context.user_data["new_job_name"]=name
-    await update.message.reply_text(
-        f"🆕 *Add this job?*\n\n🏗️ `{name}`\n📅 Start date: `{fmt_day(date.today())}`",
-        parse_mode="Markdown", reply_markup=_kb_add_confirm("jobadd"))
+    body=table([row("📍", cut(name, 26)), row("🕐", f"Starts {fmt_day(date.today())}")])
+    await show(update, screen(title("📍","Add This Job?"), "Check, then confirm", body),
+               _kb_add_confirm("jobadd", "edit"))
     return CONFIRM_NEW_JOB
 
 async def conv_job_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; await q.answer()
+    await ack(update)
+    q=update.callback_query
     choice=q.data.replace("jobadd_","")
     if choice=="edit":
-        await q.message.reply_text("🆕 Enter job site name:", reply_markup=_kb_add_cancel("jobadd"))
+        await show(update, screen(title("📍","Add Job"), "Type the site name below"), _kb_add_prompt("jobadd"))
         return ASK_NEW_JOB_NAME
     name=context.user_data.pop("new_job_name",None)
-    if choice!="yes" or not name:
-        await q.message.reply_text("❌ Job not added.", reply_markup=kb_back())
-        return ConversationHandler.END
+    if choice in ("home", "no") or not name:
+        await cb_back_main(update, context); return ConversationHandler.END
     if not is_admin(q.from_user.id):
-        await q.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
+        await show(update, error("Admin access removed", "This step was cancelled."), nav_buttons())
         return ConversationHandler.END
     j=add_job(name)
-    await q.message.reply_text(f"✅ *Job added!*\n🏗️ `{job_label(j)}`",parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🆕 Add Another",callback_data="add_job")],
-            [InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
+    await show(update, success(f"Job <code>#{j['id']}</code> {safe(cut(name, 20))} added.\n"
+                               f"<i>Starts {fmt_day(j.get('created_at'))}</i>"),
+               nav_buttons(btn("📍 Add Another","add_job"), btn("🚛 Log Trip","log_trip")))
     return ConversationHandler.END
 
 
 # ─────────────────────────────────────────────
 # COMPLETE / CANCEL JOB
 # ─────────────────────────────────────────────
-def _job_pick_kb(jobs, prefix):
-    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"{prefix}_{j['id']}")] for j in jobs]
-    kb.append([InlineKeyboardButton("🔙 Back",callback_data="back_main")])
-    return InlineKeyboardMarkup(kb)
-
 def _job_info(j):
     s=job_summary(j["id"])
-    txt=f"🏗️ `{job_label(j)}`\n📦 {float(s['vol']):.1f} m³ | {s['trips']} trips"
+    rows=[row("🏗️", f"{'Volume':<9}{m3(s['vol']):>15}"), row(None, f"{'Trips':<9}{s['trips']:>15}")]
     if s.get("last_trip"):
-        txt+=f"\n📅 Trips: {fmt_day(s['first_trip'])} → {fmt_day(s['last_trip'])}"
-    return txt
+        rows.append(row(None, f"{'First':<9}{fmt_day(s['first_trip']):>15}"))
+        rows.append(row(None, f"{'Last':<9}{fmt_day(s['last_trip']):>15}"))
+    return job_head(j) + "\n" + table(rows)
 
-async def _job_menu(update, action):
-    q=update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id):
-        await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back()); return
+async def _job_menu(update, action, note=None):
+    await ack(update)
+    if not is_admin(update.callback_query.from_user.id):
+        await show(update, error("Admins only", "Ask an admin to do this."), nav_buttons()); return
     jobs=get_jobs(status="active")
+    head = title("✅","Complete Job") if action=="complete" else title("❌","Cancel Job")
     if not jobs:
-        await q.edit_message_text("_No active jobs._",parse_mode="Markdown",reply_markup=kb_back()); return
-    title="✅ *Select job to complete:*" if action=="complete" else "❌ *Select job to cancel:*"
-    await q.edit_message_text(title,parse_mode="Markdown",
-        reply_markup=_job_pick_kb(jobs, "do_complete" if action=="complete" else "do_cancel"))
+        await show(update, screen(head, "No active jobs", note or ""), nav_buttons()); return
+    rows=[[job_button(j, "do_complete" if action=="complete" else "do_cancel")] for j in jobs]
+    await show(update, screen(head, "Choose a job", note or ""), rows + nav_buttons())
 
 async def _job_ask(update, action):
-    """Step 2: show the job and ask for confirmation before changing it."""
-    q=update.callback_query; await q.answer()
+    await ack(update)
+    q=update.callback_query
     if not is_admin(q.from_user.id):
-        await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back()); return
+        await show(update, error("Admins only", "Ask an admin to do this."), nav_buttons()); return
     jid=int(q.data.rsplit("_",1)[1])
     j=get_job(jid)
-    if not j or j.get("status")!="active":
-        await q.edit_message_text("⚠️ That job is no longer active.",reply_markup=kb_back()); return
     menu="complete_job" if action=="complete" else "cancel_job"
+    if not j or j.get("status")!="active":
+        await show(update, error("Job not active", "Pick another job."), nav_buttons(back=menu)); return
     if action=="complete":
-        head="✅ *Complete this job?*"; note="It will be closed and removed from the trip list."
-        yes=InlineKeyboardButton("✅ Confirm Complete",callback_data=f"cfm_complete_{jid}")
+        head=title("✅","Complete Job?"); note="💡 <i>It leaves the trip list.</i>"
     else:
-        head="❌ *Cancel this job?*"; note="It will be marked cancelled and removed from the trip list. Trips already logged are kept."
-        yes=InlineKeyboardButton("❌ Confirm Cancel Job",callback_data=f"cfm_cancel_{jid}")
-    await q.edit_message_text(f"{head}\n\n{_job_info(j)}\n\n{note}",parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[yes],[InlineKeyboardButton("🔙 Back",callback_data=menu)]]))
+        head=title("⚠️","Cancel Job?"); note="💡 <i>Logged trips are kept.\nIt leaves the trip list.</i>"
+    await show(update, screen(head, "Check, then confirm", _job_info(j) + "\n" + note),
+               [[btn("✅ Confirm", f"cfm_{action}_{jid}"), btn("❌ Cancel", menu)]]
+               + nav_buttons(back=menu))
 
 async def _job_do(update, action):
-    q=update.callback_query; await q.answer()
+    await ack(update)
+    q=update.callback_query
     if not is_admin(q.from_user.id):
-        await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back()); return
+        await show(update, error("Admins only", "Ask an admin to do this."), nav_buttons()); return
     jid=int(q.data.rsplit("_",1)[1])
     j=get_job(jid)
+    menu="complete_job" if action=="complete" else "cancel_job"
     if not j or j.get("status")!="active":
-        await q.edit_message_text("⚠️ That job is no longer active.",reply_markup=kb_back()); return
+        await show(update, error("Job not active", "It was already closed."), nav_buttons(back=menu)); return
     set_job_status(jid,"completed" if action=="complete" else "cancelled")
     cdel_prefix("summary_","breakdown_")
-    head=(f"✅ *Job completed on {fmt_day(date.today())}*" if action=="complete"
-          else f"❌ *Job cancelled on {fmt_day(date.today())}*")
-    await q.edit_message_text(f"{head}\n\n{_job_info(j)}",parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
+    word="completed" if action=="complete" else "cancelled"
+    await show(update, success(f"<code>#{jid}</code> {safe(cut(j['name'], 18))} {word}.\n"
+                               f"<i>{fmt_day(date.today())}</i>"),
+               nav_buttons(btn("🏗️ Job Status","job_status")))
 
 async def cb_complete_menu(update: Update, context: ContextTypes.DEFAULT_TYPE): await _job_menu(update, "complete")
 async def cb_cancel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):   await _job_menu(update, "cancel")
@@ -969,235 +990,257 @@ async def cb_cfm_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):    
 
 
 # ─────────────────────────────────────────────
-# DELETE REPORTS
+# DELETE REPORTS (only when stock integration is off)
 # ─────────────────────────────────────────────
-_PL={"daily":"Today","weekly":"This week","monthly":"This month","all":"ALL trips ever"}
+_PL={"daily":"Today","weekly":"This week","monthly":"This month","all":"All trips ever"}
+_DEL_OFF = error("Deleting is turned off", "Trips are linked to stock.")
 
 async def cb_del_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id):
-        await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back()); return
-    await q.edit_message_text("🗑️ *Delete Records*\n\n⚠️ This is permanent.",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🗑️ Today",callback_data="delask_daily")],
-            [InlineKeyboardButton("🗑️ This Week",callback_data="delask_weekly")],
-            [InlineKeyboardButton("🗑️ This Month",callback_data="delask_monthly")],
-            [InlineKeyboardButton("⚠️ Delete ALL",callback_data="delask_all")],
-            [InlineKeyboardButton("⬅️ Back",callback_data="back_main")]]))
+    await ack(update)
+    if not is_admin(update.callback_query.from_user.id):
+        await show(update, error("Admins only", "Ask an admin to do this."), nav_buttons()); return
+    if CEMENT_INTEGRATION_ENABLED:
+        await show(update, _DEL_OFF, nav_buttons()); return
+    await show(update, screen(title("❌","Delete Trips"), "Choose what to delete",
+                              "⚠️ <b>This is permanent.</b>"),
+               [[btn("❌ Today","delask_daily"), btn("❌ This Week","delask_weekly")],
+                [btn("❌ This Month","delask_monthly"), btn("⚠️ All Trips","delask_all")]] + nav_buttons())
 
 async def cb_del_ask(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; period=q.data.replace("delask_",""); await q.answer()
+    await ack(update)
+    period=update.callback_query.data.replace("delask_","")
     if CEMENT_INTEGRATION_ENABLED:
-        await q.edit_message_text("🚫 Trip deletion is disabled while automatic cement deductions are active. This protects stock and trip history.", reply_markup=kb_back())
-        return
-    await q.edit_message_text(
-        f"⚠️ Delete *{_PL[period]}*?\n\nThis cannot be undone.",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Yes, delete",callback_data=f"deldo_{period}")],
-            [InlineKeyboardButton("❌ Cancel",callback_data="delete_reports_menu")]]))
+        await show(update, _DEL_OFF, nav_buttons()); return
+    await show(update, screen(title("⚠️","Delete Trips?"), _PL[period], "<b>This cannot be undone.</b>"),
+               [[btn("✅ Confirm",f"deldo_{period}"), btn("❌ Cancel","delete_reports_menu")]]
+               + nav_buttons(back="delete_reports_menu"))
 
 async def cb_del_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; period=q.data.replace("deldo_",""); await q.answer()
+    await ack(update)
+    period=update.callback_query.data.replace("deldo_","")
     if CEMENT_INTEGRATION_ENABLED:
-        await q.edit_message_text("🚫 Trip deletion is disabled while automatic cement deductions are active. This protects stock and trip history.", reply_markup=kb_back())
-        return
+        await show(update, _DEL_OFF, nav_buttons()); return
     n=delete_trips(period)
-    await q.edit_message_text(f"🗑️ Deleted *{n}* records.",parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🗑️ Delete More",callback_data="delete_reports_menu")],
-            [InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
+    await show(update, success(f"{n} trip records deleted."), nav_buttons(back="delete_reports_menu"))
 
-
-
-def get_all_users():
-    return db("SELECT * FROM users ORDER BY joined_at DESC", many=True) or []
-
-def set_user_role(uid, role):
-    db("UPDATE users SET role=%s WHERE user_id=%s", (role, uid))
-    cdel(f"role_{uid}")
 
 # ─────────────────────────────────────────────
 # REPORTS / EXPORT
 # ─────────────────────────────────────────────
+_PERIOD_BTNS = [("daily","📊 Today"),("weekly","📊 This Week"),("monthly","📊 This Month")]
+
 async def cb_menu_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    await q.edit_message_text("📊 *Select period:*",parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📅 Today",callback_data="rep_daily")],
-            [InlineKeyboardButton("🗓️ This Week",callback_data="rep_weekly")],
-            [InlineKeyboardButton("📆 This Month",callback_data="rep_monthly")],
-            [InlineKeyboardButton("⬅️ Back",callback_data="back_main")]]))
+    await ack(update)
+    b=[btn(lbl, f"rep_{p}") for p,lbl in _PERIOD_BTNS]
+    await show(update, screen(title("📊","Reports"), "Choose a period"),
+               [b[:2], b[2:]] + nav_buttons())
 
 async def cb_menu_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    await q.edit_message_text("📥 *Export to Excel:*",parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📅 Today",callback_data="exp_daily")],
-            [InlineKeyboardButton("🗓️ This Week",callback_data="exp_weekly")],
-            [InlineKeyboardButton("📆 This Month",callback_data="exp_monthly")],
-            [InlineKeyboardButton("⬅️ Back",callback_data="back_main")]]))
+    await ack(update)
+    b=[btn(lbl, f"exp_{p}") for p,lbl in _PERIOD_BTNS]
+    await show(update, screen(title("📊","Excel Export"), "Choose a period",
+                              "💡 <i>The file arrives as a\nnew message.</i>"),
+               [b[:2], b[2:]] + nav_buttons())
 
 async def cb_text_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; period=q.data.replace("rep_",""); await q.answer()
-    await q.edit_message_text(text_report(period),parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back",callback_data="menu_reports")]]))
+    await ack(update)
+    period=update.callback_query.data.replace("rep_","")
+    await typing(update, context)
+    await show(update, report_html(period),
+               [[btn("🔄 Refresh", f"rep_{period}"), btn("📊 Excel", f"exp_{period}")]]
+               + nav_buttons(back="menu_reports"))
 
 async def cb_excel_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update, "Preparing the file…")
     q=update.callback_query; period=q.data.replace("exp_","")
-    await q.answer("Generating…")
-    buf=excel_report(period)
-    await context.bot.send_document(
-        chat_id=q.message.chat_id,
-        document=InputFile(buf,filename=f"trips_{period}_{date.today()}.xlsx"),
-        caption=f"📥 *{plabel(period)}*",parse_mode="Markdown")
+    await typing(update, context, ChatAction.UPLOAD_DOCUMENT)
+    a,b=period_dates(period)
+    sub=fmt_day(a) if a==b else f"{fmt_day(a)} – {fmt_day(b)}"
+    name={"daily":"Daily","weekly":"Weekly","monthly":"Monthly"}[period]
+    try:
+        buf=excel_report(period)
+        await context.bot.send_document(
+            chat_id=q.message.chat_id,
+            document=InputFile(buf,filename=f"trips_{period}_{date.today()}.xlsx"),
+            caption=screen(title("📊", f"{name} Export"), sub, stamp=True), parse_mode=PARSE)
+    except Exception:
+        log.exception("Excel export failed")
+        await q.message.reply_text(error("Export failed", "Please try again in a minute."),
+                                   parse_mode=PARSE, reply_markup=kb_back())
 
 
 # ─────────────────────────────────────────────
-# LOG TRIP  Job→Grade→Truck→Confirm→Volume
+# LOG TRIP  Job→Grade→Truck→Confirm→Volume→Save
 # ─────────────────────────────────────────────
-async def _ask_job(reply, context) -> int:
+def _trip_head(step, sub):
+    return f"{title('🚛','Log Trip')}\n{subtitle(f'Step {step} of 4 · {sub}')}\n{DIVIDER}"
+
+def _trip_so_far(ud):
+    rows=[]
+    if "job" in ud:   rows.append(row("📍", cut(f"#{ud.get('job_id','')} {ud.get('job_name', ud['job'])}", 26)))
+    if "grade" in ud: rows.append(row("🏗️", ud["grade"]))
+    if "plate" in ud: rows.append(row("🚛", cut(ud["plate"], 26)))
+    return table(rows) if rows else ""
+
+async def _ask_job(update, context) -> int:
     jobs=get_jobs(status="active")
     if not jobs:
-        await reply("⚠️ No active jobs. Ask admin to add one.", reply_markup=kb_back())
+        await show(update, error("No active jobs", "Ask an admin to add one."), nav_buttons())
         return ConversationHandler.END
-    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"tj_{j['id']}")] for j in jobs]
-    kb.append([NAV_CANCEL])
-    await reply("📍 *Step 1/4 — Select Job Site:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+    rows=[[job_button(j, "tj")] for j in jobs]
+    rows.append([btn("⬅️ Back","tc_cancel"), btn("🏠 Home","tc_cancel")])
+    await show(update, _trip_head(1, "Choose site"), rows)
     return ASK_JOB
 
-async def _ask_grade(reply, context) -> int:
-    await reply(f"🧱 *Step 2/4 — Select Concrete Grade:*\nJob: `{context.user_data['job']}`",
-                parse_mode="Markdown", reply_markup=kb_grades())
+async def _ask_grade(update, context) -> int:
+    await show(update, f"{_trip_head(2, 'Choose grade')}\n{_trip_so_far(context.user_data)}", kb_grades())
     return ASK_GRADE
 
-async def _ask_truck(reply, context) -> int:
+async def _ask_truck(update, context) -> int:
     trucks=get_trucks()
-    kb=[[InlineKeyboardButton(f"🚛 {t['plate']}",callback_data=f"tp_{t['plate']}")] for t in trucks]
-    kb.append([InlineKeyboardButton("✏️ Type manually",callback_data="tp_manual")])
-    kb.append(nav_row("grade"))
-    await reply(f"🚛 *Step 3/4 — Select Truck:*\n"
-                f"Job: `{context.user_data['job']}` | Grade: `{context.user_data['grade']}`",
-                parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+    b=[btn(f"🚛 {cut(t['plate'], 14)}", f"tp_{t['plate']}") for t in trucks]
+    rows=[b[i:i+2] for i in range(0, len(b), 2)]
+    rows.append([btn("🚛 Other Plate","tp_manual")])
+    rows.append(trip_nav("grade"))
+    await show(update, f"{_trip_head(3, 'Choose truck')}\n{_trip_so_far(context.user_data)}", rows)
     return ASK_PLATE
 
-async def _ask_plate_ok(reply, context) -> int:
-    await reply(f"⚠️ *Confirm:*\n🏗️ `{context.user_data['job']}`\n"
-                f"🧱 `{context.user_data['grade']}`\n🚛 `{context.user_data['plate']}`\n\nCorrect?",
-                parse_mode="Markdown", reply_markup=kb_confirm())
+async def _ask_plate_ok(update, context) -> int:
+    await show(update, f"{_trip_head(3, 'Is this right?')}\n{_trip_so_far(context.user_data)}", kb_confirm())
     return CONFIRM_TRIP
 
-async def _ask_volume(reply, context) -> int:
-    await reply(f"📦 *Step 4/4 — Volume (m³):*\n"
-                f"🏗️ `{context.user_data['job']}` | 🧱 `{context.user_data['grade']}` | 🚛 `{context.user_data['plate']}`\n\n"
-                "Tap a volume below, or *type the number and press send* (e.g. 7.5).",
-                parse_mode="Markdown", reply_markup=kb_volumes())
+async def _ask_volume(update, context) -> int:
+    await show(update, f"{_trip_head(4, 'Volume in m³')}\n{_trip_so_far(context.user_data)}\n"
+                       "💡 <i>Tap a volume or type it,\ne.g. 7.5</i>", kb_volumes())
     return ASK_VOLUME
 
 async def conv_trip_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; uid=q.from_user.id; await q.answer()
-    if not get_role(uid):
-        await q.edit_message_text("🚫 Access denied."); return ConversationHandler.END
+    await ack(update)
+    if not get_role(update.callback_query.from_user.id):
+        await show(update, error("No access", "Ask a Stock bot admin to add you.")); return ConversationHandler.END
     context.user_data.clear()
-    return await _ask_job(q.message.reply_text, context)
+    return await _ask_job(update, context)
 
 async def conv_trip_job(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; await q.answer()
-    jid=int(q.data.replace("tj_",""))
+    await ack(update)
+    jid=int(update.callback_query.data.replace("tj_",""))
     j=get_job(jid)
     if not j or j.get("status") != "active":
-        await q.message.reply_text("⚠️ That job is no longer active."); return await _ask_job(q.message.reply_text, context)
+        await ack(update, "That job is no longer active.", alert=True)
+        return await _ask_job(update, context)
     context.user_data["job"]=job_label(j); context.user_data["job_name"]=j["name"]; context.user_data["job_id"]=j["id"]
-    return await _ask_grade(q.message.reply_text, context)
+    return await _ask_grade(update, context)
 
 async def conv_trip_grade(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; await q.answer()
-    context.user_data["grade"]=q.data.replace("grade_","")
-    return await _ask_truck(q.message.reply_text, context)
+    await ack(update)
+    context.user_data["grade"]=update.callback_query.data.replace("grade_","")
+    return await _ask_truck(update, context)
 
 async def conv_trip_plate_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; plate=q.data.replace("tp_",""); await q.answer()
+    await ack(update)
+    plate=update.callback_query.data.replace("tp_","")
     if plate=="manual":
-        await q.message.reply_text("✏️ Type the truck plate:",
-            reply_markup=InlineKeyboardMarkup([nav_row("plate")]))
+        await show(update, f"{_trip_head(3, 'Type the plate')}\n{_trip_so_far(context.user_data)}\n"
+                           "💡 <i>Send the plate number\nas a message.</i>",
+                   [trip_nav("plate")])
         return ASK_PLATE_MANUAL
     context.user_data["plate"]=plate
-    return await _ask_plate_ok(q.message.reply_text, context)
+    return await _ask_plate_ok(update, context)
 
 async def conv_trip_plate_manual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if get_role(update.effective_user.id) not in ("admin", "operator"):
-        await update.message.reply_text("🚫 Trip entry permission was removed. This operation was cancelled.")
+        await update.message.reply_text(error("Trip access removed", "This trip was cancelled."), parse_mode=PARSE)
         return ConversationHandler.END
     context.user_data["plate"]=update.message.text.strip().upper()
-    return await _ask_plate_ok(update.message.reply_text, context)
+    return await _ask_plate_ok(update, context)
 
 async def conv_trip_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q=update.callback_query; await q.answer()
-    if q.data=="plate_no":
-        return await _ask_truck(q.message.reply_text, context)
-    return await _ask_volume(q.message.reply_text, context)
+    await ack(update)
+    if update.callback_query.data=="plate_no":
+        return await _ask_truck(update, context)
+    return await _ask_volume(update, context)
 
 async def conv_trip_nav(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """🔙 Back and ❌ Cancel buttons anywhere in the trip flow."""
-    q=update.callback_query; await q.answer()
-    reply=q.message.reply_text
-    target=q.data
+    """⬅️ Back and 🏠 Home buttons anywhere in the trip flow."""
+    await ack(update)
+    target=update.callback_query.data
     needed={"tb_grade":["job"],"tb_plate":["job","grade"],"tb_volume":["job","grade","plate"]}
     if target=="tc_cancel" or any(k not in context.user_data for k in needed.get(target,[])):
         context.user_data.clear()
-        await reply("❌ Trip cancelled. Nothing was saved.", reply_markup=kb_back())
+        u=update.callback_query.from_user
+        await show(update, main_menu_text(u, get_role(u.id), "❌ <b>Trip cancelled</b>\n<i>Nothing was saved.</i>"),
+                   kb_main(u.id))
         return ConversationHandler.END
-    if target=="tb_job":    return await _ask_job(reply, context)
-    if target=="tb_grade":  return await _ask_grade(reply, context)
-    if target=="tb_plate":  return await _ask_truck(reply, context)
-    if target=="tb_volume": return await _ask_volume(reply, context)
+    if target=="tb_job":    return await _ask_job(update, context)
+    if target=="tb_grade":  return await _ask_grade(update, context)
+    if target=="tb_plate":  return await _ask_truck(update, context)
+    if target=="tb_volume": return await _ask_volume(update, context)
     return ConversationHandler.END
 
 async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q = update.callback_query
     if q:
-        await q.answer()
-        reply = q.message.reply_text
+        await ack(update)
         raw = q.data.replace("vol_", "")
     else:
-        reply = update.message.reply_text
         raw = update.message.text.strip().replace(",", ".")
     if get_role(update.effective_user.id) not in ("admin", "operator"):
-        await reply("🚫 Trip entry permission was removed. This operation was cancelled.")
+        await show(update, error("Trip access removed", "This trip was cancelled."))
         context.user_data.clear()
         return ConversationHandler.END
     if "job" not in context.user_data:
-        await reply("⚠️ This trip was interrupted. Please tap Log Trip and start again.", reply_markup=kb_back())
+        await show(update, error("Trip was interrupted", "Tap 🚛 Log Trip to start again."), nav_buttons())
         return ConversationHandler.END
     try:
         vol=float(raw.lower().replace("m3","").replace("m³","").strip())
         if vol<=0: raise ValueError
     except ValueError:
-        await reply("❌ Enter a valid positive number (e.g. 7.5)", reply_markup=kb_volumes())
+        await show(update, error("Not a valid volume", "Type a number, e.g. 7.5") + "\n" + DIVIDER, kb_volumes())
         return ASK_VOLUME
     context.user_data["vol"]=vol
     ud=context.user_data
-    await reply(
-        f"📋 *Confirm Trip*\n━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏗️ Job: `{ud['job']}`\n🧱 Grade: `{ud['grade']}`\n🚛 Truck: `{ud['plate']}`\n"
-        f"📦 Volume: `{vol:g} m³`\n📅 Date: `{fmt_day(date.today())}`\n━━━━━━━━━━━━━━━━━━━━\n"
-        "Save this trip? Materials will be deducted from stock.",
-        parse_mode="Markdown", reply_markup=kb_save_trip())
+    body=table([row("📍", cut(f"#{ud.get('job_id','')} {ud.get('job_name', ud['job'])}", 26)),
+                row("🏗️", f"{'Grade':<8}{cut(ud['grade'], 10):>10}"),
+                row("🚛", f"{'Truck':<8}{cut(ud['plate'], 10):>10}"),
+                row(None, f"{'Volume':<8}{m3(vol):>10}"),
+                row("🕐", f"{'Date':<8}{fmt_day(date.today()):>10}")])
+    await show(update, screen(title("🚛","Confirm Trip"), "Check, then save",
+                              body + "\n💡 <i>Saving takes materials\nfrom stock.</i>"), kb_save_trip())
     return CONFIRM_SAVE
 
+_SHORT_RE = re.compile(r"([A-Za-z][A-Za-z #0-9]*): needs ([\d,\.]+) (kg|L), available (-?[\d,\.]+) (kg|L)")
+_SHORT_NAMES = {"Cement":"Cement","Sand":"Sand","Aggregate #00":"Agg #00","Aggregate #01":"Agg #01",
+                "Aggregate #02":"Agg #02","Admixture":"Admix L"}
+
+def _save_error_html(exc):
+    msg=str(exc)
+    shorts=_SHORT_RE.findall(msg)
+    if shorts:
+        rows=[row(None, f"{'Item':<8}{'Need':>10}{'Have':>9}")]
+        for name, need, _u1, have, _u2 in shorts:
+            n=float(need.replace(",","")); h=float(have.replace(",",""))
+            rows.append(row("🔴", f"{_SHORT_NAMES.get(name.strip(), cut(name,8)):<8}{n:>10,.0f}{h:>9,.0f}"))
+        return (error("Trip not saved", "Not enough stock.") + "\n" + table(rows) +
+                "\n💡 <i>Add stock in the Stock bot,\nthen tap ✅ Save Trip again.</i>")
+    if "mix design" in msg.lower() or "cement factor" in msg.lower():
+        return error("Trip not saved", "Mix design missing for this grade. Ask a Stock admin.")
+    if "registered" in msg.lower():
+        return error("Trip not saved", "Your Stock bot account is not active.")
+    return error("Trip not saved", "Please try again. If it repeats, tell an admin.")
+
 async def conv_trip_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    q = update.callback_query; await q.answer()
-    reply = q.message.reply_text
+    await ack(update)
+    q = update.callback_query
     ud = context.user_data
     if get_role(update.effective_user.id) not in ("admin", "operator"):
-        await reply("🚫 Trip entry permission was removed. This operation was cancelled.")
+        await show(update, error("Trip access removed", "This trip was cancelled."))
         ud.clear(); return ConversationHandler.END
     if not all(k in ud for k in ("job", "grade", "plate", "vol")):
-        await reply("⚠️ This trip was interrupted. Please tap Log Trip and start again.", reply_markup=kb_back())
+        await show(update, error("Trip was interrupted", "Tap 🚛 Log Trip to start again."), nav_buttons())
         return ConversationHandler.END
     job=ud["job"]; grade=ud["grade"]; plate=ud["plate"]; vol=ud["vol"]
     log.warning(f"Trip submit: user={update.effective_user.id} job={job} grade={grade} plate={plate} vol={vol}")
+    await typing(update, context)
     try:
         # The confirm message ID makes a double tap save only one trip.
         trip_id = await asyncio.to_thread(
@@ -1206,23 +1249,84 @@ async def conv_trip_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         log.warning(f"Trip saved: id={trip_id}")
     except Exception as exc:
         log.exception("Trip save / material deduction failed")
-        await reply(
-            f"❌ Trip was not saved. No materials were deducted.\n\n{exc}",
-            reply_markup=kb_save_trip())
+        await show(update, _save_error_html(exc) + "\n" + DIVIDER, kb_save_trip())
         return CONFIRM_SAVE
     ud.clear()
-    await reply(
-        f"✅ *Trip Saved!*\n"
-        f"📍 `{job}`\n"
-        f"🧱 `{grade}`  🚛 `{plate}`  📦 `{vol:g} m³`\n"
-        f"🕐 `{datetime.now().strftime('%H:%M')}, {fmt_day(date.today())}`",
-        parse_mode="Markdown",reply_markup=kb_trip_done())
+    body=table([row("🏗️", f"{'Grade':<8}{cut(grade,10):>10}"),
+                row("🚛", f"{'Truck':<8}{cut(plate,10):>10}"),
+                row(None, f"{'Volume':<8}{m3(vol):>10}")])
+    await show(update, success(f"Trip <code>#{trip_id}</code> saved.\n"
+                               f"📍 {safe(cut(job, 26))}") + "\n" + body + "\n" + timestamp(),
+               kb_trip_done())
     return ConversationHandler.END
 
 async def conv_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
-    await update.message.reply_text("❌ Cancelled.")
+    u=update.effective_user
+    await update.message.reply_text(
+        main_menu_text(u, get_role(u.id), "❌ <b>Cancelled</b>\n<i>Nothing was saved.</i>"),
+        parse_mode=PARSE, reply_markup=kb_main(u.id))
     return ConversationHandler.END
+
+
+# ─────────────────────────────────────────────
+# REPORT TEXT
+# ─────────────────────────────────────────────
+def report_html(period):
+    trips = fetch_trips(period)
+    a, b = period_dates(period)
+    name = {"daily":"Daily Report","weekly":"Weekly Report","monthly":"Monthly Report"}[period]
+    sub = fmt_day(a) if a == b else f"{fmt_day(a)} – {fmt_day(b)}"
+    if not trips:
+        return screen(title("📊", name), sub, "💡 <i>No trips recorded yet.</i>", stamp=True)
+    def group(key):
+        d = {}
+        for t in trips:
+            k = key(t)
+            d.setdefault(k, [0.0, 0])
+            d[k][0] += float(t["volume"]); d[k][1] += 1
+        return d
+    jobs = group(lambda t: short_job(t))
+    grades = group(lambda t: t.get("concrete_grade") or "N/A")
+    trucks = group(lambda t: t["truck_plate"])
+    days = group(lambda t: fmt_day(t["logged_at"]))
+    tv = sum(x[0] for x in jobs.values()); tt = sum(x[1] for x in jobs.values())
+
+    def tab(head, d, dots=False):
+        items = sorted(d.items(), key=lambda x: -x[1][0])
+        rows = [row(None, f"{head:<13}{'m³':>8}{'Trips':>6}")]
+        for i, (k, (v, n)) in enumerate(items):
+            icon = None
+            if dots and len(items) >= 3:
+                icon = "🟢" if i == 0 else ("🔴" if i == len(items) - 1 else None)
+            rows.append(row(icon, f"{cut(k, 13):<13}{v:>8.1f}{n:>6}"))
+        return table(rows)
+
+    summary = table([row("🏗️", f"{'Volume':<10}{m3(tv):>14}"),
+                     row("🚛", f"{'Trips':<10}{tt:>14}"),
+                     row("📍", f"{'Sites':<10}{len(jobs):>14}")])
+    parts = [f"<b>Summary</b>\n{summary}",
+             f"<b>📍 By site</b>\n{tab('Site', jobs)}",
+             f"<b>🏗️ By grade</b>\n{tab('Grade', grades)}"]
+    if a != b:
+        dsort = dict(sorted(days.items(), key=lambda x: datetime.strptime(x[0], "%b %d/%Y")))
+        rows = [row(None, f"{'Date':<13}{'m³':>8}{'Trips':>6}")] + \
+               [row(None, f"{k:<13}{v:>8.1f}{n:>6}") for k, (v, n) in dsort.items()]
+        parts.append(f"<b>🕐 By date</b>\n{table(rows)}")
+    parts.append(f"<b>🚛 By truck</b>\n{tab('Truck', trucks, dots=True)}")
+    # Grades per site — long detail, collapsed
+    per = {}
+    for t in trips:
+        per.setdefault(short_job(t, 26), {}).setdefault(t.get("concrete_grade") or "N/A", [0.0, 0])
+        g = per[short_job(t, 26)][t.get("concrete_grade") or "N/A"]
+        g[0] += float(t["volume"]); g[1] += 1
+    detail = "\n".join(f"<b>{safe(site)}</b>\n" + "\n".join(
+        f"  {safe(g)} · {m3(v)} · {n} trips" for g, (v, n) in sorted(gd.items(), key=lambda x: -x[1][0]))
+        for site, gd in per.items())
+    parts.append(f"<b>Grades per site</b>\n<blockquote expandable>{detail}</blockquote>")
+    if len(trucks) >= 3:
+        parts.append("🟢 busiest · 🔴 least used")
+    return screen(title("📊", name), sub, "\n\n".join(parts), stamp=True)
 
 
 
@@ -1350,8 +1454,18 @@ def main():
             threading.Thread(target=_start_health,daemon=True).start()
         kill_webhook()
 
+    async def _post_init(application):
+        try:
+            await application.bot.set_my_commands([
+                BotCommand("start", "Open the main menu"),
+                BotCommand("cancel", "Stop the current step"),
+            ])
+        except Exception as e:
+            log.warning(f"set_my_commands failed: {e}")
+
     app=(Application.builder()
          .token(BOT_TOKEN)
+         .post_init(_post_init)
          .concurrent_updates(False)
          .connection_pool_size(8)
          .build())
@@ -1359,15 +1473,15 @@ def main():
     add_job_conv=ConversationHandler(
         entry_points=[CallbackQueryHandler(conv_job_start,pattern="^add_job$")],
         states={ASK_NEW_JOB_NAME:[MessageHandler(filters.TEXT&~filters.COMMAND,conv_job_save)],
-                CONFIRM_NEW_JOB:[CallbackQueryHandler(conv_job_confirm,pattern="^jobadd_(yes|edit|no)$")]},
-        fallbacks=[CallbackQueryHandler(conv_job_confirm,pattern="^jobadd_no$"),CommandHandler("cancel",conv_cancel)],
+                CONFIRM_NEW_JOB:[CallbackQueryHandler(conv_job_confirm,pattern="^jobadd_(yes|edit|no|home)$")]},
+        fallbacks=[CallbackQueryHandler(conv_job_confirm,pattern="^jobadd_(no|home)$"),CommandHandler("cancel",conv_cancel)],
         allow_reentry=True,
     )
     add_truck_conv=ConversationHandler(
         entry_points=[CallbackQueryHandler(conv_truck_start,pattern="^add_truck$")],
         states={ASK_NEW_TRUCK:[MessageHandler(filters.TEXT&~filters.COMMAND,conv_truck_save)],
-                CONFIRM_NEW_TRUCK:[CallbackQueryHandler(conv_truck_confirm,pattern="^truckadd_(yes|edit|no)$")]},
-        fallbacks=[CallbackQueryHandler(conv_truck_confirm,pattern="^truckadd_no$"),CommandHandler("cancel",conv_cancel)],
+                CONFIRM_NEW_TRUCK:[CallbackQueryHandler(conv_truck_confirm,pattern="^truckadd_(yes|edit|no|home)$")]},
+        fallbacks=[CallbackQueryHandler(conv_truck_confirm,pattern="^truckadd_(no|home)$"),CommandHandler("cancel",conv_cancel)],
         allow_reentry=True,
     )
     log_trip_conv=ConversationHandler(
@@ -1395,6 +1509,7 @@ def main():
     # Then all other handlers (group 1)
     app.add_handler(TypeHandler(Update, authorization_gate), group=-1)
     app.add_handler(CommandHandler("start",cmd_start),                                              group=1)
+    app.add_handler(CommandHandler("cancel",cmd_cancel_global),                                     group=1)
     app.add_handler(CallbackQueryHandler(cb_back_main,       pattern="^back_main$"),                group=0)
     app.add_handler(CallbackQueryHandler(cb_job_status,      pattern="^job_status$"),               group=1)
     app.add_handler(CallbackQueryHandler(cb_manage_trucks,   pattern="^manage_trucks$"),            group=1)
@@ -1417,6 +1532,15 @@ def main():
 
     async def error_handler(update, context):
         log.warning(f"Error: {context.error}")
+        # Users see a short friendly message, never the raw error.
+        try:
+            if isinstance(update, Update) and update.callback_query:
+                await update.callback_query.answer("Something went wrong. Please try again.", show_alert=True)
+            elif isinstance(update, Update) and update.effective_message:
+                await update.effective_message.reply_text(
+                    error("Something went wrong", "Please try again. If it repeats, tell an admin."), parse_mode=PARSE)
+        except Exception:
+            pass
     app.add_error_handler(error_handler)
 
     WEBHOOK_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
