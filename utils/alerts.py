@@ -4,7 +4,7 @@ from aiogram import Bot
 from database.queries import AsyncSessionLocal, get_active_recipients, get_material_threshold, get_all_users, get_last_low_stock_alert, set_last_low_stock_alert
 from utils import materials as M
 from database.models import UserRole
-from utils.formatters import fmt_kg, fmt_dt, now_local
+from utils.ui_style import MATERIAL_SHORT, qty, row, screen, table, title
 from utils.logger import logger
 
 async def check_and_send_low_stock_alert(bot: Bot, current_stock: float, material: str = "cement"):
@@ -18,7 +18,13 @@ async def check_and_send_low_stock_alert(bot: Bot, current_stock: float, materia
             logger.info(f"Low {material} stock alert suppressed (cooldown).")
             return
         shortage = threshold - current_stock
-        alert_text = f"⚠️ LOW {M.label(material).upper()} STOCK\n━━━━━━━━━━━━━━━\n📦 Stock: {M.fmt_qty(current_stock, material)}\n🔻 Min: {M.fmt_qty(threshold, material)}\n❗ Shortage: {M.fmt_qty(shortage, material)}\n━━━━━━━━━━━━━━━\n🚚 Please order delivery.\n🕐 {fmt_dt(now_local())}"
+        level = "🔴" if current_stock <= 0 else "🟡"
+        alert_text = screen(
+            title("⚠️", f"Low {MATERIAL_SHORT[material]} Stock"), "Below the minimum level",
+            table([row(level, f"{'Stock':<10}{qty(current_stock, material):>16}"),
+                   row(None, f"{'Minimum':<10}{qty(threshold, material):>16}"),
+                   row(None, f"{'Short by':<10}{qty(shortage, material):>16}")]) +
+            "\n🚛 <b>Please order a delivery.</b>", stamp=True)
 
         async def send_alerts():
             sent_ids = set()

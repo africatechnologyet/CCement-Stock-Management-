@@ -1,6 +1,7 @@
 import asyncio
 import signal
 from aiogram import Bot, Dispatcher
+from aiogram.types import BotCommand, ErrorEvent
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -27,6 +28,33 @@ async def main():
     dp.include_router(operator_router)
     dp.include_router(reports_router)
     dp.include_router(common_router)
+
+    @dp.errors()
+    async def on_error(event: ErrorEvent):
+        """Log the real error; show the user a short, friendly message."""
+        logger.exception("Unhandled error", exc_info=event.exception)
+        upd = event.update
+        text = "❌ <b>Something went wrong</b>\n<i>Please try again. If it repeats, tell an admin.</i>"
+        try:
+            if upd.callback_query:
+                await upd.callback_query.answer("Something went wrong. Please try again.", show_alert=True)
+            elif upd.message:
+                await upd.message.answer(text)
+        except Exception:
+            pass
+        return True
+
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Open the main menu"),
+            BotCommand(command="stock", description="Material stock levels"),
+            BotCommand(command="producible", description="m³ each grade can make"),
+            BotCommand(command="receive", description="Record a delivery"),
+            BotCommand(command="history", description="Material history"),
+            BotCommand(command="cancel", description="Stop the current step"),
+        ])
+    except Exception as e:
+        logger.warning(f"set_my_commands failed: {e}")
 
     async def shutdown():
         logger.info("Received shutdown signal, stopping bot...")

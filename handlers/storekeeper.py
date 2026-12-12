@@ -9,229 +9,311 @@ from database.models import UserRole
 from database.queries import (
     AsyncSessionLocal, add_receipt, get_receipts, get_receipts_count, add_audit_log, get_all_users,
     get_material_usage, get_material_usage_count, get_adjustments, get_adjustments_count,
+    get_material_threshold,
 )
-from keyboards.reply import main_menu, cancel_kb, back_kb, confirm_kb, material_kb
-from keyboards.pagination import pagination_kb
 from utils import materials as M
 from utils.alerts import check_and_send_low_stock_alert
-from utils.formatters import fmt_dt
+from utils.ui_style import (
+    DIVIDER, MATERIAL_ICON, MATERIAL_SHORT, btn, confirm_rows, cut, error, material_rows, nav_buttons,
+    qty as fmt_qty, row, safe, screen, show, status_dot, stock_level, success, table, timestamp,
+    tip, title, typing, unit_of, when,
+)
 from utils.logger import logger
 
 router = Router()
 
 class ReceiptStates(StatesGroup):
+    material = State()
     supplier = State()
     truck = State()
-    material = State()
     quantity = State()
     confirm = State()
 
 class HistoryStates(StatesGroup):
     material = State()
 
+NO_ACCESS = error("No access", "Ask an admin for an invite link.")
+
 def _require_role(db_user, *roles):
     return db_user and db_user.is_active and db_user.role in roles
 
-def _qty_prompt(material):
-    return f"Step 4/4 — Quantity of <b>{M.label(material)}</b> ({M.unit_word(material)}):"
+def _mat_line(material):
+    return f"{MATERIAL_ICON[material]} {M.label(material)} ({unit_of(material)})"
+
+def _head(step, sub):
+    return f"{title('🚛', 'Receive Delivery')}\n<i>Step {step} of 4 · {safe(sub)}</i>\n{DIVIDER}"
+
+def _so_far(data):
+    rows = []
+    if data.get("material"): rows.append(row(MATERIAL_ICON[data["material"]], f"{M.label(data['material'])} ({unit_of(data['material'])})"))
+    if data.get("supplier"): rows.append(row(None, cut(data["supplier"], 26)))
+    if data.get("truck"):    rows.append(row("🚛", cut(data["truck"], 26)))
+    return table(rows) if rows else ""
+
+def _step_rows():
+    return [[btn("⬅️ Back", "back"), btn("🏠 Home", "home")]]
+
+# ---- step screens ----
+async def ask_material(target, state):
+    await state.set_state(ReceiptStates.material)
+    await show(target, _head(1, "Choose material"),
+               material_rows(M.MATERIAL_KEYS) + [[btn("⬅️ Back", "home"), btn("🏠 Home", "home")]])
+
+async def ask_supplier(target, state):
+    await state.set_state(ReceiptStates.supplier)
+    data = await state.get_data()
+    await show(target, f"{_head(2, 'Supplier')}\n{_so_far(data)}\n{tip('Type the supplier name.')}", _step_rows())
+
+async def ask_truck(target, state):
+    await state.set_state(ReceiptStates.truck)
+    data = await state.get_data()
+    await show(target, f"{_head(3, 'Truck plate')}\n{_so_far(data)}\n{tip('Type the truck plate number.')}", _step_rows())
+
+async def ask_quantity(target, state, note=None):
+    await state.set_state(ReceiptStates.quantity)
+    data = await state.get_data()
+    mat = data["material"]
+    text = f"{_head(4, f'Quantity in {unit_of(mat)}')}\n{_so_far(data)}\n{tip(f'Type the quantity in {M.unit_word(mat)}.')}"
+    if note:
+        text = f"{note}\n{text}"
+    await show(target, text, _step_rows())
+
+async def ask_confirm(target, state):
+    await state.set_state(ReceiptStates.confirm)
+    data = await state.get_data()
+    mat = data["material"]
+    body = table([
+        row(MATERIAL_ICON[mat], f"{M.label(mat)} ({unit_of(mat)})"),
+        row(None, f"{'Supplier':<9}{cut(data['supplier'], 17):>17}"),
+        row("🚛", f"{'Truck':<9}{cut(data['truck'], 17):>17}"),
+        row(None, f"{'Quantity':<9}{fmt_qty(data['quantity'], mat):>17}"),
+    ])
+    await show(target, screen(title("🚛", "Confirm Delivery"), "Check, then confirm", body),
+               confirm_rows(yes="rcv:yes"))
+
+# ---- entry ----
+async def start_receive(target, state, db_user):
+    if not _require_role(db_user, UserRole.ADMIN, UserRole.STOREKEEPER):
+        await show(target, error("Not allowed", "Only storekeepers and admins receive stock."), nav_buttons())
+        return
+    await state.clear()
+    await ask_material(target, state)
 
 @router.message(Command("receive"))
 @router.message(F.text == "📥 Receive")
 async def cmd_receive(message: Message, state: FSMContext, db_user):
-    allowed = [UserRole.ADMIN, UserRole.STOREKEEPER]
-    if not _require_role(db_user, *allowed):
-        await message.answer("❌ Access denied.")
-        return
-    await state.clear()
-    await state.set_state(ReceiptStates.material)
-    await message.answer("📥 New Receipt\nStep 1/4 — Select Material:", reply_markup=material_kb(back=False))
+    await start_receive(message, state, db_user)
 
-@router.message(ReceiptStates.material)
-async def receive_material(message: Message, state: FSMContext, db_user):
-    if not message.text or message.text.startswith('/') or message.text in ("❌ Cancel", "🔙 Back"):
-        await state.clear()
-        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
-        return
-    material = M.material_from_text(message.text)
-    if not material:
-        await message.answer("⚠️ Choose a material using the buttons.", reply_markup=material_kb(back=False))
-        return
+@router.callback_query(F.data == "m:receive")
+async def cb_receive(cb: CallbackQuery, state: FSMContext, db_user):
+    await start_receive(cb, state, db_user)
+
+# ---- step handlers ----
+@router.callback_query(ReceiptStates.material, F.data.startswith("mat:"))
+async def receive_material(cb: CallbackQuery, state: FSMContext):
+    material = cb.data.split(":", 1)[1]
+    if material not in M.MATERIALS:
+        await cb.answer(); return
     await state.update_data(material=material)
-    await state.set_state(ReceiptStates.supplier)
-    await message.answer(f"📦 {M.name_with_unit(material)}\nStep 2/4 — Supplier Name:", reply_markup=back_kb())
+    await ask_supplier(cb, state)
 
-@router.message(ReceiptStates.supplier)
-async def receive_supplier(message: Message, state: FSMContext, db_user):
-    if not message.text or message.text.startswith('/') or message.text == "❌ Cancel":
-        await state.clear()
-        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
-        return
-    if message.text == "🔙 Back":
-        await state.set_state(ReceiptStates.material)
-        await message.answer("Step 1/4 — Select Material:", reply_markup=material_kb(back=False))
-        return
+@router.message(ReceiptStates.supplier, F.text, ~F.text.startswith("/"))
+async def receive_supplier(message: Message, state: FSMContext):
     await state.update_data(supplier=message.text.strip())
-    await state.set_state(ReceiptStates.truck)
-    await message.answer("Step 3/4 — Truck Plate Number:", reply_markup=back_kb())
+    await ask_truck(message, state)
 
-@router.message(ReceiptStates.truck)
-async def receive_truck(message: Message, state: FSMContext, db_user):
-    if not message.text or message.text.startswith('/') or message.text == "❌ Cancel":
-        await state.clear()
-        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
-        return
-    if message.text == "🔙 Back":
-        await state.set_state(ReceiptStates.supplier)
-        await message.answer("Step 2/4 — Supplier Name:", reply_markup=back_kb())
-        return
+@router.message(ReceiptStates.truck, F.text, ~F.text.startswith("/"))
+async def receive_truck(message: Message, state: FSMContext):
     await state.update_data(truck=message.text.strip().upper())
-    material = (await state.get_data())["material"]
-    await state.set_state(ReceiptStates.quantity)
-    await message.answer(_qty_prompt(material), parse_mode="HTML", reply_markup=back_kb())
+    await ask_quantity(message, state)
 
-@router.message(ReceiptStates.quantity)
-async def receive_quantity(message: Message, state: FSMContext, db_user):
-    if not message.text or message.text.startswith('/') or message.text == "❌ Cancel":
-        await state.clear()
-        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
-        return
-    if message.text == "🔙 Back":
-        await state.set_state(ReceiptStates.truck)
-        await message.answer("Step 3/4 — Truck Plate Number:", reply_markup=back_kb())
-        return
+@router.message(ReceiptStates.quantity, F.text, ~F.text.startswith("/"))
+async def receive_quantity(message: Message, state: FSMContext):
     data = await state.get_data()
     material = data["material"]
     try:
-        qty = float(message.text.strip().replace(",",""))
+        qty = float((message.text or "").strip().replace(",", ""))
         if qty <= 0: raise ValueError
     except ValueError:
-        await message.answer(f"⚠️ Invalid quantity. Enter {M.label(material)} in {M.unit_word(material)}.")
+        await ask_quantity(message, state, error("Not a valid quantity", f"Type a number in {M.unit_word(material)}."))
         return
     await state.update_data(quantity=qty)
-    await state.set_state(ReceiptStates.confirm)
-    await message.answer(
-        f"📋 Confirm Receipt\n📦 Material: {M.name_with_unit(material)}\n🏭 Supplier: {data['supplier']}\n"
-        f"🚚 Truck: {data['truck']}\n⚖️ Quantity: {M.fmt_qty(qty, material)}\nConfirm?",
-        reply_markup=confirm_kb())
+    await ask_confirm(message, state)
 
-@router.message(ReceiptStates.confirm)
-async def receive_confirm(message: Message, state: FSMContext, db_user, bot):
-    data = await state.get_data()
-    if message.text == "🔙 Back":
-        await state.set_state(ReceiptStates.quantity)
-        await message.answer(_qty_prompt(data["material"]), parse_mode="HTML", reply_markup=back_kb())
-        return
-    if message.text != "✅ Confirm":
+@router.message(ReceiptStates.material, F.text, ~F.text.startswith("/"))
+async def receive_material_typed(message: Message, state: FSMContext):
+    await message.answer(tip("Tap a material button above."))
+
+@router.message(ReceiptStates.confirm, F.text, ~F.text.startswith("/"))
+async def receive_confirm_typed(message: Message, state: FSMContext):
+    await message.answer(tip("Tap ✅ Confirm or ❌ Cancel above."))
+
+# ---- back ----
+@router.callback_query(ReceiptStates.material, F.data == "back")
+async def back_from_material(cb, state: FSMContext, db_user):
+    from handlers.common import cb_home
+    await cb_home(cb, state, db_user)
+
+@router.callback_query(ReceiptStates.supplier, F.data == "back")
+async def back_to_material(cb, state: FSMContext):
+    await ask_material(cb, state)
+
+@router.callback_query(ReceiptStates.truck, F.data == "back")
+async def back_to_supplier(cb, state: FSMContext):
+    await ask_supplier(cb, state)
+
+@router.callback_query(ReceiptStates.quantity, F.data == "back")
+async def back_to_truck(cb, state: FSMContext):
+    await ask_truck(cb, state)
+
+@router.callback_query(ReceiptStates.confirm, F.data == "back")
+async def back_to_quantity(cb, state: FSMContext):
+    await ask_quantity(cb, state)
+
+# ---- save ----
+@router.callback_query(ReceiptStates.confirm, F.data == "rcv:yes")
+async def receive_confirm(cb: CallbackQuery, state: FSMContext, db_user, bot):
+    if not _require_role(db_user, UserRole.ADMIN, UserRole.STOREKEEPER):
         await state.clear()
-        await message.answer("❌ Cancelled.", reply_markup=main_menu(db_user.role))
-        return
+        await show(cb, error("Not allowed", "Your access changed."), nav_buttons()); return
+    data = await state.get_data()
     await state.clear()
     material = data["material"]
     name = M.label(material)
+    icon = MATERIAL_ICON[material]
+    await typing(cb)
     try:
         async with AsyncSessionLocal() as session:
             receipt, new_stock = await add_receipt(session, db_user.id, data["supplier"], data["truck"], data["quantity"], material)
-            await add_audit_log(session, message.from_user.id, "RECEIPT_ADDED",
+            await add_audit_log(session, cb.from_user.id, "RECEIPT_ADDED",
                                 f"Material: {name}, Supplier: {data['supplier']}, Qty: {M.fmt_qty(data['quantity'], material)}", user_id=db_user.id)
+            minimum = await get_material_threshold(session, material)
+    except Exception:
+        logger.exception("Receipt save failed")
+        await show(cb, error("Delivery not saved", "Please try again. If it repeats, tell an admin."),
+                   nav_buttons(btn("🚛 Try Again", "m:receive")))
+        return
 
-            notif_text = (f"🚛 <b>New {name} Truck Received</b>\n━━━━━━━━━━━━━━━━━━━━━━\n📦 Material: <b>{name}</b>\n🏭 Supplier: <b>{data['supplier']}</b>\n"
-                          f"🚚 Truck: <b>{data['truck']}</b>\n⚖️ Quantity: <b>{M.fmt_qty(data['quantity'], material)}</b>\n"
-                          f"📊 New {name} Balance: <b>{M.fmt_qty(new_stock, material)}</b>\n👤 Recorded by: {db_user.full_name}\n🕐 {fmt_dt(datetime.utcnow())}")
-            async def notify():
-                async with AsyncSessionLocal() as ns:
-                    for u in await get_all_users(ns):
-                        if u.role == UserRole.ADMIN and u.is_active:
-                            try:
-                                await bot.send_message(u.telegram_id, notif_text, parse_mode="HTML")
-                            except Exception as e:
-                                logger.warning(f"Notify {u.telegram_id} failed: {e}")
-            asyncio.create_task(notify())
+    dot = status_dot(stock_level(new_stock, minimum)).strip() or None
+    rows = [row(icon, f"{'Received':<10}{fmt_qty(data['quantity'], material):>16}"),
+            row(dot, f"{'Balance':<10}{fmt_qty(new_stock, material):>16}")]
+    summary = (f"{icon} {safe(MATERIAL_SHORT[material])} delivery saved.\n"
+               f"Receipt <code>#{receipt.id}</code> · 🚛 <code>{safe(cut(data['truck'], 14))}</code>\n"
+               + table(rows) + "\n" + timestamp())
+    await show(cb, success(summary),
+               nav_buttons(btn("🚛 Receive More", "m:receive"), btn("📦 Stock", "m:stock")))
 
-        await message.answer(
-            f"✅ {name} receipt recorded!\n⚖️ Received: {M.fmt_qty(data['quantity'], material)}\n"
-            f"📊 New {name} balance: <b>{M.fmt_qty(new_stock, material)}</b>",
-            parse_mode="HTML", reply_markup=main_menu(db_user.role))
-        await check_and_send_low_stock_alert(bot, new_stock, material)
-    except Exception as e:
-        await message.answer(f"❌ Error: {e}", reply_markup=main_menu(db_user.role))
+    notif = screen(title("🚛", f"{name} Received"), f"Recorded by {cut(db_user.full_name, 20)}",
+                   table([row(icon, f"{'Quantity':<10}{fmt_qty(data['quantity'], material):>16}"),
+                          row(None, f"{'Balance':<10}{fmt_qty(new_stock, material):>16}")]) +
+                   f"\n📍 {safe(cut(data['supplier'], 26))}" +
+                   f"\n🚛 <code>{safe(cut(data['truck'], 20))}</code>", stamp=True)
+    async def notify():
+        async with AsyncSessionLocal() as ns:
+            for u in await get_all_users(ns):
+                if u.role == UserRole.ADMIN and u.is_active and u.telegram_id != cb.from_user.id:
+                    try:
+                        await bot.send_message(u.telegram_id, notif)
+                    except Exception as e:
+                        logger.warning(f"Notify {u.telegram_id} failed: {e}")
+    asyncio.create_task(notify())
+    await check_and_send_low_stock_alert(bot, new_stock, material)
 
 
 # ========== HISTORY (per material) ==========
+PAGE = 5
+
+async def ask_history_material(target, state):
+    await state.set_state(HistoryStates.material)
+    await show(target, screen(title("📊", "History"), "Choose a material"),
+               material_rows(M.MATERIAL_KEYS) + [[btn("⬅️ Back", "home"), btn("🏠 Home", "home")]])
+
 @router.message(Command("history"))
 @router.message(F.text == "📜 History")
 async def cmd_history(message: Message, state: FSMContext, db_user):
     if not (db_user and db_user.is_active):
-        await message.answer("❌ Access denied.")
-        return
+        await message.answer(NO_ACCESS); return
     await state.clear()
-    await state.set_state(HistoryStates.material)
-    await message.answer("📜 History — Select Material:", reply_markup=material_kb(back=False))
+    await ask_history_material(message, state)
 
-@router.message(HistoryStates.material)
-async def history_material(message: Message, state: FSMContext, db_user):
-    if not message.text or message.text.startswith('/') or message.text == "❌ Cancel":
-        await state.clear()
-        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
-        return
-    material = M.material_from_text(message.text)
-    if not material:
-        await message.answer("⚠️ Choose a material using the buttons.", reply_markup=material_kb(back=False))
-        return
+@router.callback_query(F.data == "m:history")
+async def cb_history(cb: CallbackQuery, state: FSMContext, db_user):
+    if not (db_user and db_user.is_active):
+        await show(cb, NO_ACCESS); return
+    await state.clear()
+    await ask_history_material(cb, state)
+
+@router.message(HistoryStates.material, F.text, ~F.text.startswith("/"))
+async def history_material_typed(message: Message):
+    await message.answer(tip("Tap a material button above."))
+
+@router.callback_query(HistoryStates.material, F.data.startswith("mat:"))
+async def history_material(cb: CallbackQuery, state: FSMContext, db_user):
+    material = cb.data.split(":", 1)[1]
+    if material not in M.MATERIALS:
+        await cb.answer(); return
     await state.set_state(None)
-    await state.update_data(page=1, db_user=db_user, history_material=material)
-    await message.answer(f"📜 {M.label(material)} history:", reply_markup=main_menu(db_user.role))
-    await show_history_page(message, 1, state)
+    await state.update_data(history_material=material)
+    await show_history_page(cb, material, 1, db_user)
 
-def _usage_line(u, material):
-    extra = ""
-    if u["m3"]:
-        extra = f" | {u['m3']:g} m³" + (f" {u['grade']}" if u["grade"] else "") + (f" @ {u['per_m3']:g} {M.unit(material)}/m³" if u["per_m3"] else "")
-    return f"#{u['id']} | {fmt_dt(u['timestamp'])}\n   {M.fmt_qty(u['quantity'], material)}{extra}\n   Stock after: {M.fmt_qty(u['stock_after'], material)}"
+def _rec_rows(r, material):
+    return [row("🚛", f"{when(r.timestamp):<12}{fmt_qty(r.quantity_kg, material):>15}"),
+            row(None, f"{cut(r.supplier_name, 13):<13}{cut(r.truck_number, 14):>14}"),
+            row(None, f"{'Balance':<10}{fmt_qty(r.stock_after, material):>17}")]
 
-async def show_history_page(message: Message, page: int, state: FSMContext, callback_query: CallbackQuery = None):
-    data = await state.get_data()
-    db_user = data.get("db_user")
-    material = data.get("history_material", "cement")
-    if not db_user: return
+def _use_rows(u, material):
+    detail = f"{(u['m3'] or 0):g} m³ {u['grade'] or ''}".strip() if u["m3"] else "Used"
+    return [row("🏗️", f"{when(u['timestamp']):<12}{fmt_qty(u['quantity'], material):>15}"),
+            row(None, f"{cut(detail, 13):<13}{cut(u['project'] or '', 14):>14}"),
+            row(None, f"{'Balance':<10}{fmt_qty(u['stock_after'], material):>17}")]
+
+def _adj_rows(a, material):
+    sign = "+" if a.adjustment_type.value == "add" else "−"
+    return [row("⚙️", f"{when(a.timestamp):<12}{sign + fmt_qty(a.quantity_kg, material):>15}"),
+            row(None, cut(a.reason, 27)),
+            row(None, f"{'Balance':<10}{fmt_qty(a.stock_after, material):>17}")]
+
+async def show_history_page(target, material, page, db_user):
+    await typing(target)
     name = M.label(material)
-    limit, offset = 5, (page-1)*5
+    offset = (page - 1) * PAGE
+    sections = []
     async with AsyncSessionLocal() as session:
         if db_user.role == UserRole.STOREKEEPER:
-            records = await get_receipts(session, user_id=db_user.id, offset=offset, limit=limit, material=material)
+            recs = await get_receipts(session, user_id=db_user.id, offset=offset, limit=PAGE, material=material)
             total = await get_receipts_count(session, user_id=db_user.id, material=material)
-            title = f"📜 Recent {name} Receipts"
-            lines = [f"#{r.id} | {fmt_dt(r.timestamp)}\n   {M.fmt_qty(r.quantity_kg, material)} from {r.supplier_name} ({r.truck_number})\n   Stock after: {M.fmt_qty(r.stock_after, material)}" for r in records]
+            if recs: sections.append(("🚛 Deliveries", [x for r in recs for x in _rec_rows(r, material)]))
         elif db_user.role == UserRole.OPERATOR:
-            records = await get_material_usage(session, material, user_id=db_user.id, offset=offset, limit=limit)
+            uses = await get_material_usage(session, material, user_id=db_user.id, offset=offset, limit=PAGE)
             total = await get_material_usage_count(session, material, user_id=db_user.id)
-            title = f"📜 Recent {name} Consumptions"
-            lines = [_usage_line(u, material) for u in records]
+            if uses: sections.append(("🏗️ Used in production", [x for u in uses for x in _use_rows(u, material)]))
         else:
-            receipts = await get_receipts(session, offset=offset, limit=limit, material=material)
-            usage = await get_material_usage(session, material, offset=offset, limit=limit)
-            adjustments = await get_adjustments(session, offset=offset, limit=limit, material=material)
+            recs = await get_receipts(session, offset=offset, limit=PAGE, material=material)
+            uses = await get_material_usage(session, material, offset=offset, limit=PAGE)
+            adjs = await get_adjustments(session, offset=offset, limit=PAGE, material=material)
             total = max(await get_receipts_count(session, material=material),
                         await get_material_usage_count(session, material),
                         await get_adjustments_count(session, material=material))
-            title = f"📜 Recent {name} Transactions"
-            lines = []
-            if receipts:
-                lines += ["Receipts:"] + [f"  📥 #{r.id} {fmt_dt(r.timestamp)} | {M.fmt_qty(r.quantity_kg, material)} from {r.supplier_name} → {M.fmt_qty(r.stock_after, material)}" for r in receipts]
-            if usage:
-                lines += ["\nConsumptions:"] + [f"  📤 #{u['id']} {fmt_dt(u['timestamp'])} | {M.fmt_qty(u['quantity'], material)}" + (f" | {u['m3']:g} m³ {u['grade'] or ''}" if u["m3"] else "") + f" → {M.fmt_qty(u['stock_after'], material)}" for u in usage]
-            if adjustments:
-                lines += ["\nAdjustments:"] + [f"  {'➕' if a.adjustment_type.value == 'add' else '➖'} #{a.id} {fmt_dt(a.timestamp)} | {M.fmt_qty(a.quantity_kg, material)} ({a.reason}) → {M.fmt_qty(a.stock_after, material)}" for a in adjustments]
-    if not lines: text = f"No {name} records found."
-    else: text = f"{title}\n\n" + "\n".join(lines)
-    total_pages = (total + limit - 1) // limit
-    kb = pagination_kb(page, total_pages, "history")
-    if callback_query:
-        await callback_query.message.edit_text(text, reply_markup=kb)
-        await callback_query.answer()
+            if recs: sections.append(("🚛 Deliveries", [x for r in recs for x in _rec_rows(r, material)]))
+            if uses: sections.append(("🏗️ Used in production", [x for u in uses for x in _use_rows(u, material)]))
+            if adjs: sections.append(("⚙️ Adjustments", [x for a in adjs for x in _adj_rows(a, material)]))
+    pages = max(1, (total + PAGE - 1) // PAGE)
+    if sections:
+        body = "\n".join(f"<b>{h}</b>\n{table(rows)}" for h, rows in sections)
     else:
-        await message.answer(text, reply_markup=kb)
+        body = tip(f"No {name} records yet.")
+    nav = []
+    if page < pages: nav.append(btn("📊 Older", f"hist:{material}:{page + 1}"))
+    if page > 1:     nav.append(btn("📊 Newer", f"hist:{material}:{page - 1}"))
+    sub = f"{name} ({unit_of(material)}) · page {page}/{pages}"
+    await show(target, screen(title("📊", "History"), sub, body, stamp=True),
+               ([nav] if nav else []) + [[btn("⬅️ Back", "m:history"), btn("🏠 Home", "home")]])
 
-@router.callback_query(lambda c: c.data and c.data.startswith("history_"))
-async def history_page_callback(callback: CallbackQuery, state: FSMContext):
-    page = int(callback.data.split("_")[1])
-    await show_history_page(callback.message, page, state, callback_query=callback)
+@router.callback_query(F.data.startswith("hist:"))
+async def history_page_callback(cb: CallbackQuery, db_user):
+    if not (db_user and db_user.is_active):
+        await show(cb, NO_ACCESS); return
+    _, material, page = cb.data.split(":")
+    if material not in M.MATERIALS:
+        await cb.answer(); return
+    await show_history_page(cb, material, int(page), db_user)

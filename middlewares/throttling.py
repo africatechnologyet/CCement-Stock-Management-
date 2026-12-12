@@ -15,9 +15,9 @@ class ThrottlingMiddleware(BaseMiddleware):
             now = datetime.utcnow()
             if (now - user_last_command[tg_user.id]).total_seconds() < 1:
                 if isinstance(event, Message):
-                    await event.answer("⏳ Too many requests. Please slow down.")
+                    await event.answer("⚠️ <b>Too fast</b>\n<i>Wait a second, then try again.</i>")
                 elif isinstance(event, CallbackQuery):
-                    await event.answer("⏳ Too many requests. Please slow down.", show_alert=False)
+                    await event.answer("Wait a second, then tap again.", show_alert=False)
                 return
             user_last_command[tg_user.id] = now
         return await handler(event, data)
