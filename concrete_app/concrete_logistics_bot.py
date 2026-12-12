@@ -787,16 +787,11 @@ async def cb_job_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         dot=status_dot(job_level(s))
         rows=[row(dot.strip() or None, f"{'Volume':<9}{m3(s['vol']):>15}"),
               row(None, f"{'Trips':<9}{s['trips']:>15}")]
-        if s.get("last_trip"):
-            rows.append(row(None, f"{'Last trip':<9}{fmt_day(s['last_trip']):>15}"))
         for r in bd:
             rows.append(row(None, f"{cut(r['concrete_grade'],9):<9}{m3(r['vol']):>15}"))
         blocks.append(job_head(j) + "\n" + table(rows))
-    legend=(f"🟢 trip in last {JOB_YELLOW_IDLE_DAYS} days\n"
-            f"🟡 idle {JOB_YELLOW_IDLE_DAYS}+ days\n🔴 idle {JOB_RED_IDLE_DAYS}+ days or no trips")
     await show(update, screen(title("🏗️","Active Jobs"), f"{len(jobs)} site(s) in progress",
-                              "\n\n".join(blocks) + f"\n\n<blockquote expandable>{legend}</blockquote>",
-                              stamp=True), nav)
+                              "\n\n".join(blocks)), nav)
 
 
 # ─────────────────────────────────────────────
