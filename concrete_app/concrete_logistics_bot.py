@@ -3,7 +3,7 @@ Integrated Concrete Logistics Telegram Bot
 PostgreSQL | Shared Cement database
 """
 
-import os, logging, io, threading, time, requests, re
+import os, logging, io, threading, time, requests, re, asyncio
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta, date
 from typing import Optional
@@ -317,6 +317,8 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None):
     conn = get_pool().getconn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            # Never let a stuck lock freeze the bot: fail fast with a clear error.
+            cur.execute("SET LOCAL lock_timeout = '8s'; SET LOCAL statement_timeout = '20s'")
             if source_message_id is not None:
                 cur.execute(
                     "SELECT id FROM trips WHERE user_id=%s AND source_message_id=%s",
@@ -602,6 +604,9 @@ async def authorization_gate(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if user is None:
         raise ApplicationHandlerStop
     role = get_role(user.id)
+    msg = update.effective_message
+    log.warning(f"Update from {user.id} role={role}: "
+                f"{(update.callback_query.data if update.callback_query else (msg.text if msg and msg.text else ''))[:40]!r}")
     if role is None:
         if update.callback_query:
             await update.callback_query.answer("Access denied. Contact a Cement administrator.", show_alert=True)
@@ -981,8 +986,10 @@ async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.message.reply_text("❌ Enter a valid positive number (e.g. 7.5)")
         return ASK_VOLUME
     job=context.user_data["job"]; grade=context.user_data["grade"]; plate=context.user_data["plate"]
+    log.warning(f"Trip submit: user={update.effective_user.id} job={job} grade={grade} plate={plate} vol={vol}")
     try:
-        trip_id = save_trip(update.effective_user.id,job,grade,plate,vol,update.message.message_id)
+        trip_id = await asyncio.to_thread(save_trip, update.effective_user.id,job,grade,plate,vol,update.message.message_id)
+        log.warning(f"Trip saved: id={trip_id}")
     except Exception as exc:
         log.exception("Trip save / material deduction failed")
         await update.message.reply_text(
