@@ -57,9 +57,8 @@ async def daily_screen(target):
     poured = table([row("🏗️", f"{'Poured':<10}{m3(poured_m3):>14}")])
     body = (f"{poured}\n<b>🚛 Received and used</b>\n{table(moves)}\n"
             + (f"<b>⚙️ Adjustments</b>\n{table(adj_rows)}\n" if any_adj else "")
-            + f"<b>📦 Balance</b>\n{table(bal)}\n"
-            "<i>kg · Admix in litres</i>\n🔴 at/below min  🟡 near min")
-    await show(target, screen(title("📊", "Daily Report"), local_date.strftime("%d %b %Y"), body, stamp=True),
+            + f"<b>📦 Balance</b>\n{table(bal)}")
+    await show(target, screen(title("📊", "Daily Report"), local_date.strftime("%d %b %Y"), body),
                nav_buttons(btn("🔄 Refresh", "m:daily"), btn("📊 Monthly Report", "m:monthly")))
 
 
@@ -142,13 +141,13 @@ async def send_monthly(target):
     for m, d in per_mat.items():
         rows.append(row(None, f"{MATERIAL_SHORT[m]:<8}{d['received']:>9,.0f}{d['consumed']:>9,.0f}"))
     caption = screen(title("📊", "Monthly Report"), datetime(year, month, 1).strftime("%B %Y"),
-                     table(rows) + "\n<i>kg · Admix in litres</i>", stamp=True)
+                     table(rows))
     await msg.answer_document(
         BufferedInputFile(buf.read(), filename=f"material_report_{month_name}.xlsx"),
         caption=caption,
         reply_markup=None,
     )
-    await msg.answer(tip("The Excel file is above."),
+    await msg.answer(title("📊", "Excel file sent"),
                      reply_markup=kb(nav_buttons(btn("📊 Daily Report", "m:daily"))))
 
 

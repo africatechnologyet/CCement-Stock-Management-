@@ -24,7 +24,7 @@ async def check_and_send_low_stock_alert(bot: Bot, current_stock: float, materia
             table([row(level, f"{'Stock':<10}{qty(current_stock, material):>16}"),
                    row(None, f"{'Minimum':<10}{qty(threshold, material):>16}"),
                    row(None, f"{'Short by':<10}{qty(shortage, material):>16}")]) +
-            "\n🚛 <b>Please order a delivery.</b>", stamp=True)
+            "\n🚛 <b>Please order a delivery.</b>")
 
         async def send_alerts():
             sent_ids = set()

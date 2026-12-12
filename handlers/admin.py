@@ -71,7 +71,7 @@ ROLE_FROM_KEY = {"storekeeper": UserRole.STOREKEEPER, "operator": UserRole.OPERA
                  "management": UserRole.MANAGEMENT, "admin": UserRole.ADMIN}
 
 def _head(icon, name, step=None, total=None, sub=None):
-    s = sub if step is None else f"Step {step} of {total} · {sub}"
+    s = sub if step is None else f"Step {step}/{total} · {sub}"
     return f"{title(icon, name)}\n<i>{safe(s)}</i>\n{DIVIDER}"
 
 async def _home(target, state, db_user, note=None):
@@ -94,10 +94,10 @@ async def users_screen(target, note=None):
         body = table(rows) + "\n🟢 active  🔴 switched off\n" + \
                f"<b>Telegram IDs</b>\n<blockquote expandable>{ids}</blockquote>"
     else:
-        body = tip("No users yet.")
+        body = ""
     if note:
         body = f"{note}\n\n{body}"
-    await show(target, screen(title("⚙️", "Users"), f"{len(users)} registered", body, stamp=True),
+    await show(target, screen(title("⚙️", "Users"), f"{len(users)} registered", body),
                nav_buttons(btn("⚙️ Invite Link", "m:invite"), btn("⚙️ Add User", "m:adduser"),
                            btn("⚙️ Change Role", "m:role"), btn("❌ Remove User", "m:rmuser")))
 
@@ -122,12 +122,11 @@ class AddUserStates(StatesGroup):
 
 async def adduser_ask_id(target, state):
     await state.set_state(AddUserStates.telegram_id)
-    await show(target, _head("⚙️", "Add User", 1, 3, "Telegram ID") + "\n" +
-               tip("Type the person's numeric Telegram ID."), [[btn("⬅️ Back", "m:users"), btn("🏠 Home", "home")]])
+    await show(target, _head("⚙️", "Add User", 1, 3, "Type Telegram ID"), [[btn("⬅️ Back", "m:users"), btn("🏠 Home", "home")]])
 
 async def adduser_ask_name(target, state):
     await state.set_state(AddUserStates.full_name)
-    await show(target, _head("⚙️", "Add User", 2, 3, "Full name") + "\n" + tip("Type their full name."), STEP_NAV)
+    await show(target, _head("⚙️", "Add User", 2, 3, "Type full name"), STEP_NAV)
 
 async def adduser_ask_role(target, state):
     await state.set_state(AddUserStates.role)
@@ -304,7 +303,7 @@ async def remove_user_pick(cb: CallbackQuery, state: FSMContext, db_user):
     await state.set_state(RemoveUserStates.confirm)
     body = (table([row(None, f"{'User':<8}{cut(target.full_name, 19):>19}"),
                    row(None, f"{'Role':<8}{ROLE_NAMES[target.role]:>19}")]) +
-            f"\nID <code>{tid}</code>\n" + tip("Their history is kept."))
+            f"\nID <code>{tid}</code>")
     await show(cb, screen(title("⚠️", "Remove Access?"), "They will lose access", body),
                confirm_rows(yes="rmuser:yes", no="m:rmuser", back="m:rmuser"))
 
@@ -325,8 +324,7 @@ class InviteUserStates(StatesGroup):
 async def invite_screen(target, state):
     await state.clear()
     await state.set_state(InviteUserStates.role)
-    await show(target, screen(title("⚙️", "Invite Link"), "Choose the role",
-                              tip("One use only. Expires in 24 hours.")),
+    await show(target, screen(title("⚙️", "Invite Link"), "Choose the role"),
                ROLE_BTNS + [[btn("⬅️ Back", "m:users"), btn("🏠 Home", "home")]])
 
 @router.message(Command("create_invite"))
@@ -352,7 +350,7 @@ async def create_invite_role(cb: CallbackQuery, state: FSMContext, db_user):
     link = f"https://t.me/{bot_info.username}?start={token}"
     await state.clear()
     await show(cb, screen(title("⚙️", f"{ROLE_NAMES[role]} Invite"), "Tap the link to copy it",
-                          f"<code>{safe(link)}</code>\n" + tip("One use · expires in 24 h.\nShare it privately."), stamp=True),
+                          f"<code>{safe(link)}</code>"),
                nav_buttons(btn("⚙️ New Invite", "m:invite"), back="m:users"))
 
 
@@ -389,15 +387,13 @@ async def adj_ask_material(target, state):
 async def adj_ask_qty(target, state, note=None):
     await state.set_state(AdjustStates.quantity)
     data = await state.get_data(); m = data["material"]
-    text = _head("⚙️", "Adjust Stock", 3, 4, f"Quantity in {unit_of(m)}") + "\n" + _adj_so_far(data) + "\n" + \
-        tip(f"Type the amount in {M.unit_word(m)}.")
+    text = _head("⚙️", "Adjust Stock", 3, 4, f"Type quantity ({unit_of(m)})") + "\n" + _adj_so_far(data)
     await show(target, f"{note}\n{text}" if note else text, STEP_NAV)
 
 async def adj_ask_reason(target, state):
     await state.set_state(AdjustStates.reason)
     data = await state.get_data()
-    await show(target, _head("⚙️", "Adjust Stock", 4, 4, "Reason") + "\n" + _adj_so_far(data) + "\n" +
-               tip("Type the reason, e.g. stock count."), STEP_NAV)
+    await show(target, _head("⚙️", "Adjust Stock", 4, 4, "Type the reason") + "\n" + _adj_so_far(data), STEP_NAV)
 
 @router.message(Command("adjust"))
 @router.message(F.text == "⚙️ Adjust Stock")
@@ -480,7 +476,7 @@ async def adjust_confirm(cb: CallbackQuery, state: FSMContext, db_user, bot):
     sign = "+" if data["adj_type"] == AdjustmentType.ADD.value else "−"
     body = table([row(MATERIAL_ICON[material], f"{'Change':<9}{sign + fmt_qty(data['quantity'], material):>17}"),
                   row(dot, f"{'Balance':<9}{fmt_qty(new_stock, material):>17}")])
-    await show(cb, success(f"{MATERIAL_ICON[material]} {safe(MATERIAL_SHORT[material])} adjusted.\n{body}\n{timestamp()}"),
+    await show(cb, success(f"{MATERIAL_ICON[material]} {safe(MATERIAL_SHORT[material])} adjusted.\n{body}"),
                nav_buttons(btn("⚙️ Adjust More", "m:adjust"), btn("📦 Stock", "m:stock")))
     await check_and_send_low_stock_alert(bot, new_stock, material)
 
@@ -492,8 +488,7 @@ class SetLowStockStates(StatesGroup):
 
 async def minlvl_ask_material(target, state):
     await state.set_state(SetLowStockStates.material)
-    await show(target, _head("⚙️", "Minimum Level", 1, 2, "Material") + "\n" +
-               tip("Below this level the alert is sent."),
+    await show(target, _head("⚙️", "Minimum Level", 1, 2, "Material"),
                material_rows(M.MATERIAL_KEYS) + [[btn("⬅️ Back", "home"), btn("🏠 Home", "home")]])
 
 async def minlvl_ask_value(target, state, note=None):
@@ -502,9 +497,8 @@ async def minlvl_ask_value(target, state, note=None):
     async with AsyncSessionLocal() as session:
         current = await get_material_threshold(session, m)
     body = table([row(MATERIAL_ICON[m], f"{M.label(m)} ({unit_of(m)})"),
-                  row(None, f"{'Now':<9}{fmt_qty(current, m):>17}")]) + "\n" + \
-        tip(f"Type the new minimum in {M.unit_word(m)}.")
-    text = _head("⚙️", "Minimum Level", 2, 2, "New value") + "\n" + body
+                  row(None, f"{'Now':<9}{fmt_qty(current, m):>17}")])
+    text = _head("⚙️", "Minimum Level", 2, 2, f"Type minimum ({unit_of(m)})") + "\n" + body
     await show(target, f"{note}\n{text}" if note else text, STEP_NAV)
 
 @router.message(Command("set_low_stock"))
@@ -566,10 +560,10 @@ async def alerts_screen(target, note=None):
         body = table(rows) + "\n🟢 receiving  🔴 removed\n" + \
             f"<b>Telegram IDs</b>\n<blockquote expandable>{ids}</blockquote>"
     else:
-        body = tip("No one gets alerts yet. Admins always get them.")
+        body = ""
     if note:
         body = f"{note}\n\n{body}"
-    await show(target, screen(title("⚙️", "Low-Stock Alerts"), "Who gets the alerts", body, stamp=True),
+    await show(target, screen(title("⚙️", "Low-Stock Alerts"), "Who gets the alerts", body),
                nav_buttons(btn("⚙️ Add Recipient", "m:addrecip"), btn("❌ Remove", "m:rmrecip")))
 
 @router.message(Command("recipients"))
@@ -583,13 +577,12 @@ async def cb_alerts(cb: CallbackQuery, state: FSMContext, db_user):
 
 async def recip_ask_id(target, state):
     await state.set_state(AddRecipientStates.telegram_id)
-    await show(target, _head("⚙️", "Add Recipient", 1, 3, "Telegram ID") + "\n" +
-               tip("Type the ID. Groups start with −."),
+    await show(target, _head("⚙️", "Add Recipient", 1, 3, "Type Telegram ID"),
                [[btn("⬅️ Back", "m:alerts"), btn("🏠 Home", "home")]])
 
 async def recip_ask_label(target, state):
     await state.set_state(AddRecipientStates.label)
-    await show(target, _head("⚙️", "Add Recipient", 2, 3, "Name") + "\n" + tip("Type a name for this chat."), STEP_NAV)
+    await show(target, _head("⚙️", "Add Recipient", 2, 3, "Type a name"), STEP_NAV)
 
 async def recip_ask_type(target, state):
     await state.set_state(AddRecipientStates.is_group)
@@ -691,11 +684,11 @@ async def audit_screen(target, page):
             items.append(item)
         body = f"<blockquote expandable>" + "\n\n".join(items) + "</blockquote>"
     else:
-        body = tip("No actions logged yet.")
+        body = ""
     nav = []
     if page < pages: nav.append(btn("📊 Older", f"audit:{page + 1}"))
     if page > 1:     nav.append(btn("📊 Newer", f"audit:{page - 1}"))
-    await show(target, screen(title("📊", "Audit Log"), f"Page {page} of {pages} · {total} actions", body, stamp=True),
+    await show(target, screen(title("📊", "Audit Log"), f"Page {page} of {pages} · {total} actions", body),
                ([nav] if nav else []) + [[btn("⬅️ Back", "home"), btn("🏠 Home", "home")]])
 
 @router.message(Command("audit"))
@@ -725,7 +718,7 @@ async def mix_screen(target, note=None):
         design = await get_mix_design(session)
         sg = await get_admixture_sg(session)
     if not design:
-        body = tip("No mix design yet.")
+        body = ""
     else:
         def v(d, m):
             return f"{d[m]['design']:.0f}" if m in d and m != "admixture" else (f"{d[m]['design']:g}" if m in d else "—")
@@ -735,11 +728,10 @@ async def mix_screen(target, note=None):
             t1.append(row(None, f"{g:<6}{v(d,'cement'):>6}{v(d,'sand'):>6}{v(d,'agg00'):>6}"))
             t2.append(row(None, f"{g:<6}{v(d,'agg01'):>6}{v(d,'agg02'):>6}{v(d,'admixture'):>6}"))
         body = (f"<b>🧱 Cement · 🏖 Sand · 🪨 #00</b>\n{table(t1)}\n"
-                f"<b>🪨 #01 · 🪨 #02 · 🧪 Admix</b>\n{table(t2)}\n"
-                f"<i>kg per m³. Admixture is\nstocked in litres: kg ÷ {sg:g}.</i>")
+                f"<b>🪨 #01 · 🪨 #02 · 🧪 Admix</b>\n{table(t2)}")
     if note:
         body = f"{note}\n\n{body}"
-    await show(target, screen(title("⚙️", "Mix Design"), "Approved values per m³", body, stamp=True),
+    await show(target, screen(title("⚙️", "Mix Design"), "Approved values per m³", body),
                nav_buttons(btn("⚙️ Change Value", "m:setmix")))
 
 @router.message(Command("cement_factors"))
@@ -758,8 +750,7 @@ async def mix_ask_grade(target, state):
     async with AsyncSessionLocal() as session:
         grades = list((await get_mix_design(session)).keys()) or M.APPROVED_GRADES
     rows = [[btn(f"🏗️ {g}", f"grade:{g}") for g in grades[i:i + 3]] for i in range(0, len(grades), 3)]
-    await show(target, _head("⚙️", "Change Mix Value", 1, 3, "Grade") + "\n" +
-               tip("Only change approved values."),
+    await show(target, _head("⚙️", "Change Mix Value", 1, 3, "Grade"),
                rows + [[btn("⬅️ Back", "m:mix"), btn("🏠 Home", "home")]])
 
 async def mix_ask_material(target, state):
@@ -777,7 +768,7 @@ async def mix_ask_value(target, state, note=None):
     body = table([row("🏗️", data["grade"]), row(MATERIAL_ICON[m], M.label(m)),
                   row(None, f"{'Now':<9}{now:>17}")])
     hint = "Type kg per m³ (approved weight)." if m == "admixture" else "Type kg per m³."
-    text = _head("⚙️", "Change Mix Value", 3, 3, "New value") + "\n" + body + "\n" + tip(hint)
+    text = _head("⚙️", "Change Mix Value", 3, 3, "Type kg per m³") + "\n" + body
     await show(target, f"{note}\n{text}" if note else text, STEP_NAV)
 
 @router.message(Command("set_factor"))
@@ -834,8 +825,7 @@ async def cement_factor_value(message: Message, state: FSMContext, db_user):
     await state.set_state(CementFactorStates.confirm)
     new_txt = f"{factor:g} kg/m³"
     body = table([row("🏗️", data["grade"]), row(MATERIAL_ICON[material], M.label(material)),
-                  row(None, f"{'New':<9}{new_txt:>17}")]) + "\n" + \
-        tip("Applies to future trips only.")
+                  row(None, f"{'New':<9}{new_txt:>17}")])
     await show(message, screen(title("⚙️", "Save Mix Value?"), "Check, then confirm", body),
                confirm_rows(yes="mix:yes"))
 

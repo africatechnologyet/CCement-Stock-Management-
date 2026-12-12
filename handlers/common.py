@@ -130,15 +130,13 @@ async def producible_screen(target, db_user):
         rows_data, _stocks = await get_producible_volumes(session)
     if not rows_data:
         await show(target, screen(title("🏗️", "Producible Volume"), "No complete mix design",
-                                  tip("Ask an admin to set the mix design."), stamp=True), nav_buttons())
+                                  ""), nav_buttons())
         return
     rows = [row(None, f"{'Grade':<6}{'m³':>9}  {'Runs out':<9}")]
     for grade, vol, lim in rows_data:
         dot = status_dot(producible_level(vol))
         rows.append(row(dot.strip() or None, f"{grade:<6}{vol:>9,.1f}  {MATERIAL_SHORT[lim]:<9}"))
-    body = (table(rows) + "\n" + tip("Each grade alone — not added together.") +
-            f"\n🔴 under {PRODUCIBLE_RED_M3} m³  🟡 under {PRODUCIBLE_YELLOW_M3} m³")
-    await show(target, screen(title("🏗️", "Producible Volume"), "Current stock ÷ mix design", body, stamp=True),
+    await show(target, screen(title("🏗️", "Producible Volume"), "Current stock ÷ mix design", table(rows)),
                nav_buttons(btn("🔄 Refresh", "m:prod"), btn("📦 Stock", "m:stock")))
 
 

@@ -778,8 +778,7 @@ async def cb_job_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     jobs=get_jobs(status="active")
     nav=nav_buttons(btn("🔄 Refresh","job_status"))
     if not jobs:
-        await show(update, screen(title("🏗️","Active Jobs"), "No active jobs",
-                                  "💡 <i>Admins add jobs with\n📍 Add Job.</i>", stamp=True), nav)
+        await show(update, screen(title("🏗️","Active Jobs"), "No active jobs"), nav)
         return
     blocks=[]
     for j in jobs:
@@ -803,11 +802,11 @@ async def _trucks_screen(update, note=None):
         body=table(row("🚛", t["plate"]) for t in trucks)
         sub=f"{len(trucks)} registered"
     else:
-        body="💡 <i>Add your first truck below.</i>"; sub="No trucks yet"
+        body=""; sub="No trucks yet"
     if note: body=f"{note}\n\n{body}"
     extra=[btn("🚛 Add Truck","add_truck")]
     if trucks: extra.append(btn("❌ Clear All","clear_trucks"))
-    await show(update, screen(title("🚛","Trucks"), sub, body, stamp=True), nav_buttons(*extra))
+    await show(update, screen(title("🚛","Trucks"), sub, body), nav_buttons(*extra))
 
 async def cb_manage_trucks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ack(update)
@@ -960,10 +959,10 @@ async def _job_ask(update, action):
     if not j or j.get("status")!="active":
         await show(update, error("Job not active", "Pick another job."), nav_buttons(back=menu)); return
     if action=="complete":
-        head=title("✅","Complete Job?"); note="💡 <i>It leaves the trip list.</i>"
+        head=title("✅","Complete Job?")
     else:
-        head=title("⚠️","Cancel Job?"); note="💡 <i>Logged trips are kept.\nIt leaves the trip list.</i>"
-    await show(update, screen(head, "Check, then confirm", _job_info(j) + "\n" + note),
+        head=title("⚠️","Cancel Job?")
+    await show(update, screen(head, "Check, then confirm", _job_info(j)),
                [[btn("✅ Confirm", f"cfm_{action}_{jid}"), btn("❌ Cancel", menu)]]
                + nav_buttons(back=menu))
 
@@ -1041,8 +1040,7 @@ async def cb_menu_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_menu_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ack(update)
     b=[btn(lbl, f"exp_{p}") for p,lbl in _PERIOD_BTNS]
-    await show(update, screen(title("📊","Excel Export"), "Choose a period",
-                              "💡 <i>The file arrives as a\nnew message.</i>"),
+    await show(update, screen(title("📊","Excel Export"), "Choose a period"),
                [b[:2], b[2:]] + nav_buttons())
 
 async def cb_text_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1065,7 +1063,7 @@ async def cb_excel_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_document(
             chat_id=q.message.chat_id,
             document=InputFile(buf,filename=f"trips_{period}_{date.today()}.xlsx"),
-            caption=screen(title("📊", f"{name} Export"), sub, stamp=True), parse_mode=PARSE)
+            caption=screen(title("📊", f"{name} Export"), sub), parse_mode=PARSE)
     except Exception:
         log.exception("Excel export failed")
         await q.message.reply_text(error("Export failed", "Please try again in a minute."),
@@ -1076,7 +1074,7 @@ async def cb_excel_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # LOG TRIP  Job→Grade→Truck→Confirm→Volume→Save
 # ─────────────────────────────────────────────
 def _trip_head(step, sub):
-    return f"{title('🚛','Log Trip')}\n{subtitle(f'Step {step} of 4 · {sub}')}\n{DIVIDER}"
+    return f"{title('🚛','Log Trip')}\n{subtitle(f'Step {step}/4 · {sub}')}\n{DIVIDER}"
 
 def _trip_so_far(ud):
     rows=[]
@@ -1113,8 +1111,7 @@ async def _ask_plate_ok(update, context) -> int:
     return CONFIRM_TRIP
 
 async def _ask_volume(update, context) -> int:
-    await show(update, f"{_trip_head(4, 'Volume in m³')}\n{_trip_so_far(context.user_data)}\n"
-                       "💡 <i>Tap a volume or type it,\ne.g. 7.5</i>", kb_volumes())
+    await show(update, f"{_trip_head(4, 'Tap or type m³')}\n{_trip_so_far(context.user_data)}", kb_volumes())
     return ASK_VOLUME
 
 async def conv_trip_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1143,8 +1140,7 @@ async def conv_trip_plate_list(update: Update, context: ContextTypes.DEFAULT_TYP
     await ack(update)
     plate=update.callback_query.data.replace("tp_","")
     if plate=="manual":
-        await show(update, f"{_trip_head(3, 'Type the plate')}\n{_trip_so_far(context.user_data)}\n"
-                           "💡 <i>Send the plate number\nas a message.</i>",
+        await show(update, f"{_trip_head(3, 'Type the plate')}\n{_trip_so_far(context.user_data)}",
                    [trip_nav("plate")])
         return ASK_PLATE_MANUAL
     context.user_data["plate"]=plate
@@ -1208,7 +1204,7 @@ async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 row(None, f"{'Volume':<8}{m3(vol):>10}"),
                 row("🕐", f"{'Date':<8}{fmt_day(date.today()):>10}")])
     await show(update, screen(title("🚛","Confirm Trip"), "Check, then save",
-                              body + "\n💡 <i>Saving takes materials\nfrom stock.</i>"), kb_save_trip())
+                              body), kb_save_trip())
     return CONFIRM_SAVE
 
 _SHORT_RE = re.compile(r"([A-Za-z][A-Za-z #0-9]*): needs ([\d,\.]+) (kg|L), available (-?[\d,\.]+) (kg|L)")
@@ -1223,8 +1219,7 @@ def _save_error_html(exc):
         for name, need, _u1, have, _u2 in shorts:
             n=float(need.replace(",","")); h=float(have.replace(",",""))
             rows.append(row("🔴", f"{_SHORT_NAMES.get(name.strip(), cut(name,8)):<8}{n:>10,.0f}{h:>9,.0f}"))
-        return (error("Trip not saved", "Not enough stock.") + "\n" + table(rows) +
-                "\n💡 <i>Add stock in the Stock bot,\nthen tap ✅ Save Trip again.</i>")
+        return (error("Trip not saved", "Not enough stock. Add stock, then save again.") + "\n" + table(rows))
     if "mix design" in msg.lower() or "cement factor" in msg.lower():
         return error("Trip not saved", "Mix design missing for this grade. Ask a Stock admin.")
     if "registered" in msg.lower():
@@ -1259,7 +1254,7 @@ async def conv_trip_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 row("🚛", f"{'Truck':<8}{cut(plate,10):>10}"),
                 row(None, f"{'Volume':<8}{m3(vol):>10}")])
     await show(update, success(f"Trip <code>#{trip_id}</code> saved.\n"
-                               f"📍 {safe(cut(job, 26))}") + "\n" + body + "\n" + timestamp(),
+                               f"📍 {safe(cut(job, 26))}") + "\n" + body,
                kb_trip_done())
     return ConversationHandler.END
 
@@ -1281,7 +1276,7 @@ def report_html(period):
     name = {"daily":"Daily Report","weekly":"Weekly Report","monthly":"Monthly Report"}[period]
     sub = fmt_day(a) if a == b else f"{fmt_day(a)} – {fmt_day(b)}"
     if not trips:
-        return screen(title("📊", name), sub, "💡 <i>No trips recorded yet.</i>", stamp=True)
+        return screen(title("📊", name), sub, "No trips recorded.")
     def group(key):
         d = {}
         for t in trips:
@@ -1327,9 +1322,7 @@ def report_html(period):
         f"  {safe(g)} · {m3(v)} · {n} trips" for g, (v, n) in sorted(gd.items(), key=lambda x: -x[1][0]))
         for site, gd in per.items())
     parts.append(f"<b>Grades per site</b>\n<blockquote expandable>{detail}</blockquote>")
-    if len(trucks) >= 3:
-        parts.append("🟢 busiest · 🔴 least used")
-    return screen(title("📊", name), sub, "\n\n".join(parts), stamp=True)
+    return screen(title("📊", name), sub, "\n\n".join(parts))
 
 
 

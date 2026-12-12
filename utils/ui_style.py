@@ -137,8 +137,6 @@ def screen(head: str, sub: str = None, body: str = "", stamp: bool = False) -> s
     parts.append(DIVIDER)
     if body:
         parts.append(body)
-    if stamp:
-        parts.append(timestamp())
     return "\n".join(parts)
 
 

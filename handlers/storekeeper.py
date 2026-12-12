@@ -41,7 +41,7 @@ def _mat_line(material):
     return f"{MATERIAL_ICON[material]} {M.label(material)} ({unit_of(material)})"
 
 def _head(step, sub):
-    return f"{title('🚛', 'Receive Delivery')}\n<i>Step {step} of 4 · {safe(sub)}</i>\n{DIVIDER}"
+    return f"{title('🚛', 'Receive Delivery')}\n<i>Step {step}/4 · {safe(sub)}</i>\n{DIVIDER}"
 
 def _so_far(data):
     rows = []
@@ -62,18 +62,18 @@ async def ask_material(target, state):
 async def ask_supplier(target, state):
     await state.set_state(ReceiptStates.supplier)
     data = await state.get_data()
-    await show(target, f"{_head(2, 'Supplier')}\n{_so_far(data)}\n{tip('Type the supplier name.')}", _step_rows())
+    await show(target, f"{_head(2, 'Type supplier')}\n{_so_far(data)}", _step_rows())
 
 async def ask_truck(target, state):
     await state.set_state(ReceiptStates.truck)
     data = await state.get_data()
-    await show(target, f"{_head(3, 'Truck plate')}\n{_so_far(data)}\n{tip('Type the truck plate number.')}", _step_rows())
+    await show(target, f"{_head(3, 'Type truck plate')}\n{_so_far(data)}", _step_rows())
 
 async def ask_quantity(target, state, note=None):
     await state.set_state(ReceiptStates.quantity)
     data = await state.get_data()
     mat = data["material"]
-    text = f"{_head(4, f'Quantity in {unit_of(mat)}')}\n{_so_far(data)}\n{tip(f'Type the quantity in {M.unit_word(mat)}.')}"
+    text = f"{_head(4, f'Type quantity ({unit_of(mat)})')}\n{_so_far(data)}"
     if note:
         text = f"{note}\n{text}"
     await show(target, text, _step_rows())
@@ -199,7 +199,7 @@ async def receive_confirm(cb: CallbackQuery, state: FSMContext, db_user, bot):
             row(dot, f"{'Balance':<10}{fmt_qty(new_stock, material):>16}")]
     summary = (f"{icon} {safe(MATERIAL_SHORT[material])} delivery saved.\n"
                f"Receipt <code>#{receipt.id}</code> · 🚛 <code>{safe(cut(data['truck'], 14))}</code>\n"
-               + table(rows) + "\n" + timestamp())
+               + table(rows))
     await show(cb, success(summary),
                nav_buttons(btn("🚛 Receive More", "m:receive"), btn("📦 Stock", "m:stock")))
 
@@ -207,7 +207,7 @@ async def receive_confirm(cb: CallbackQuery, state: FSMContext, db_user, bot):
                    table([row(icon, f"{'Quantity':<10}{fmt_qty(data['quantity'], material):>16}"),
                           row(None, f"{'Balance':<10}{fmt_qty(new_stock, material):>16}")]) +
                    f"\n📍 {safe(cut(data['supplier'], 26))}" +
-                   f"\n🚛 <code>{safe(cut(data['truck'], 20))}</code>", stamp=True)
+                   f"\n🚛 <code>{safe(cut(data['truck'], 20))}</code>")
     async def notify():
         async with AsyncSessionLocal() as ns:
             for u in await get_all_users(ns):
@@ -301,12 +301,12 @@ async def show_history_page(target, material, page, db_user):
     if sections:
         body = "\n".join(f"<b>{h}</b>\n{table(rows)}" for h, rows in sections)
     else:
-        body = tip(f"No {name} records yet.")
+        body = ""
     nav = []
     if page < pages: nav.append(btn("📊 Older", f"hist:{material}:{page + 1}"))
     if page > 1:     nav.append(btn("📊 Newer", f"hist:{material}:{page - 1}"))
-    sub = f"{name} ({unit_of(material)}) · page {page}/{pages}"
-    await show(target, screen(title("📊", "History"), sub, body, stamp=True),
+    sub = f"{name} ({unit_of(material)}) · page {page}/{pages}" if sections else f"{name} · no records yet"
+    await show(target, screen(title("📊", "History"), sub, body),
                ([nav] if nav else []) + [[btn("⬅️ Back", "m:history"), btn("🏠 Home", "home")]])
 
 @router.callback_query(F.data.startswith("hist:"))
