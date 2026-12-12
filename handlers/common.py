@@ -101,9 +101,7 @@ async def stock_screen(target, db_user):
     for mat, (current, minimum) in stocks.items():
         dot = status_dot(stock_level(current, minimum))
         rows.append(row(dot.strip() or None, f"{MATERIAL_SHORT[mat]:<8}{current:>11,.0f}{minimum:>8,.0f}"))
-    body = (table(rows) + "\n<i>kg · Admix in litres</i>\n"
-            "🔴 at/below min  🟡 near min\n🟢 healthy")
-    await show(target, screen(title("📦", "Material Stock"), "Balance and minimum level", body, stamp=True),
+    await show(target, screen(title("📦", "Material Stock"), "Balance and minimum level", table(rows)),
                nav_buttons(btn("🔄 Refresh", "m:stock"), btn("🏗️ Producible", "m:prod")))
 
 
