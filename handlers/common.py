@@ -4,9 +4,10 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 from sqlalchemy import select
 from database.models import UserRole, User
-from database.queries import AsyncSessionLocal, create_user, get_current_stock, get_low_stock_threshold, add_audit_log, redeem_invite
+from database.queries import AsyncSessionLocal, create_user, get_all_stocks, get_producible_volumes, add_audit_log, redeem_invite
+from utils import materials as M
 from keyboards.reply import main_menu, REMOVE_KB
-from utils.formatters import fmt_kg, fmt_dt, stock_status_text, now_local
+from utils.formatters import fmt_dt, stock_status_text, now_local
 from utils.logger import logger
 
 router = Router()
@@ -54,10 +55,33 @@ async def cmd_stock(message: Message, db_user):
         await message.answer("❌ Access denied.")
         return
     async with AsyncSessionLocal() as session:
-        current = await get_current_stock(session)
-        threshold = await get_low_stock_threshold(session)
-    status = stock_status_text(current, threshold)
-    await message.answer(f"🏭 <b>CEMENT STOCK STATUS</b>\n━━━━━━━━━━━━━━━━━━━━━━\n📦 Current Stock:   <b>{fmt_kg(current)}</b>\n🔻 Minimum Level:   <b>{fmt_kg(threshold)}</b>\n📊 Status:          {status}\n━━━━━━━━━━━━━━━━━━━━━━\n🕐 Last Updated: {fmt_dt(now_local())}", parse_mode="HTML", reply_markup=main_menu(db_user.role))
+        stocks = await get_all_stocks(session)
+    lines = []
+    for mat, (current, threshold) in stocks.items():
+        lines.append(f"{M.MATERIALS[mat]['emoji']} <b>{M.label(mat)}</b>: <b>{M.fmt_qty(current, mat)}</b>\n"
+                     f"     Min {M.fmt_qty(threshold, mat)} · {stock_status_text(current, threshold)}")
+    await message.answer("🏭 <b>MATERIAL STOCK STATUS</b>\n━━━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines) +
+                         f"\n━━━━━━━━━━━━━━━━━━━━━━\n🕐 Last Updated: {fmt_dt(now_local())}",
+                         parse_mode="HTML", reply_markup=main_menu(db_user.role))
+
+@router.message(Command("producible"))
+@router.message(F.text == "🏗️ Producible Volume")
+async def cmd_producible(message: Message, db_user):
+    if not db_user or not db_user.is_active:
+        await message.answer("❌ Access denied.")
+        return
+    async with AsyncSessionLocal() as session:
+        rows, stocks = await get_producible_volumes(session)
+    if not rows:
+        await message.answer("No complete approved mix design is configured.", reply_markup=main_menu(db_user.role))
+        return
+    body = "\n".join(f"<b>{g}</b>: <b>{m3:,.1f} m³</b> — limited by {M.label(lim)}" for g, m3, lim in rows)
+    stock_line = "\n".join(f"  {M.label(m)}: {M.fmt_qty(v, m)}" for m, v in stocks.items())
+    await message.answer(
+        "🏗️ <b>ESTIMATED PRODUCIBLE VOLUME</b>\nby approved grade (current stock ÷ mix design)\n━━━━━━━━━━━━━━━━━━━━━━\n"
+        + body + "\n━━━━━━━━━━━━━━━━━━━━━━\n📦 Stock used:\n" + stock_line +
+        "\n\n<i>Each grade is estimated on its own — the figures are not additive.</i>",
+        parse_mode="HTML", reply_markup=main_menu(db_user.role))
 
 @router.message(Command("cancel"))
 @router.message(F.text == "❌ Cancel")

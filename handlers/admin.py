@@ -28,12 +28,14 @@ from database.queries import (
     get_audit_logs_count,
     get_active_cement_factors,
     set_cement_grade_factor,
+    get_material_threshold, get_mix_design, set_mix_factor, get_admixture_sg,
     update_user_role, deactivate_user, create_invite,
 )
 from keyboards.reply import (
     main_menu, cancel_kb, adjustment_type_kb, back_kb, back_confirm_kb,
-    group_type_kb, confirm_kb, role_selection_kb
+    group_type_kb, confirm_kb, role_selection_kb, material_kb, grade_kb
 )
+from utils import materials as M
 from keyboards.pagination import pagination_kb
 from utils.alerts import check_and_send_low_stock_alert
 from utils.formatters import fmt_kg, fmt_dt
@@ -176,9 +178,13 @@ async def cmd_users(message: Message, db_user):
 # ========== STOCK ADJUSTMENT ==========
 class AdjustStates(StatesGroup):
     adj_type = State()
+    material = State()
     quantity = State()
     reason = State()
     confirm = State()
+
+def _adj_qty_prompt(material):
+    return f"Enter <b>{M.label(material)}</b> quantity ({M.unit_word(material)}):"
 
 @router.message(Command("adjust"))
 @router.message(F.text == "⚙️ Adjust Stock")
@@ -192,7 +198,7 @@ async def cmd_adjust(message: Message, state: FSMContext, db_user):
 
 @router.message(AdjustStates.adj_type)
 async def adjust_type(message: Message, state: FSMContext, db_user):
-    if message.text.startswith("/") or message.text == "❌ Cancel":
+    if not message.text or message.text.startswith("/") or message.text == "❌ Cancel":
         await state.clear()
         await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
         return
@@ -204,39 +210,43 @@ async def adjust_type(message: Message, state: FSMContext, db_user):
         await message.answer("⚠️ Choose Add or Deduct.")
         return
     await state.update_data(adj_type=adj_type.value)
-    await state.set_state(AdjustStates.quantity)
-    await message.answer("Enter <b>Quantity (kg)</b>:", parse_mode="HTML", reply_markup=back_kb())
-async def adjust_type(message: Message, state: FSMContext):
-    if message.text == "➕ Add Stock":
-        adj_type = AdjustmentType.ADD
-    elif message.text == "➖ Deduct Stock":
-        adj_type = AdjustmentType.DEDUCT
-    else:
-        await message.answer("⚠️ Choose Add or Deduct.")
-        return
-    await state.update_data(adj_type=adj_type.value)
-    await state.set_state(AdjustStates.quantity)
-    await message.answer("Enter Quantity (kg):", reply_markup=back_kb())
+    await state.set_state(AdjustStates.material)
+    await message.answer("Select Material:", reply_markup=material_kb())
 
-@router.message(AdjustStates.quantity)
-async def adjust_quantity(message: Message, state: FSMContext, db_user):
-    if message.text.startswith('/'):
-        await state.clear()
-        await message.answer("Cancelled.")
-        return
-    if message.text == "❌ Cancel":
+@router.message(AdjustStates.material)
+async def adjust_material(message: Message, state: FSMContext, db_user):
+    if not message.text or message.text.startswith("/") or message.text == "❌ Cancel":
         await state.clear()
         await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
         return
     if message.text == "🔙 Back":
         await state.set_state(AdjustStates.adj_type)
-        await message.answer("Select type:", reply_markup=adjustment_type_kb())
+        await message.answer("Select adjustment type:", reply_markup=adjustment_type_kb())
         return
+    material = M.material_from_text(message.text)
+    if not material:
+        await message.answer("⚠️ Choose a material using the buttons.", reply_markup=material_kb())
+        return
+    await state.update_data(material=material)
+    await state.set_state(AdjustStates.quantity)
+    await message.answer(_adj_qty_prompt(material), parse_mode="HTML", reply_markup=back_kb())
+
+@router.message(AdjustStates.quantity)
+async def adjust_quantity(message: Message, state: FSMContext, db_user):
+    if not message.text or message.text.startswith('/') or message.text == "❌ Cancel":
+        await state.clear()
+        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
+        return
+    if message.text == "🔙 Back":
+        await state.set_state(AdjustStates.material)
+        await message.answer("Select Material:", reply_markup=material_kb())
+        return
+    material = (await state.get_data())["material"]
     try:
         qty = float(message.text.strip().replace(",",""))
         if qty <= 0: raise ValueError
     except ValueError:
-        await message.answer("⚠️ Invalid quantity.")
+        await message.answer(f"⚠️ Invalid quantity. Enter {M.label(material)} in {M.unit_word(material)}.")
         return
     await state.update_data(quantity=qty)
     await state.set_state(AdjustStates.reason)
@@ -244,19 +254,22 @@ async def adjust_quantity(message: Message, state: FSMContext, db_user):
 
 @router.message(AdjustStates.reason)
 async def adjust_reason(message: Message, state: FSMContext, db_user):
-    if message.text == "❌ Cancel":
+    if not message.text or message.text == "❌ Cancel":
         await state.clear()
         await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
         return
+    data = await state.get_data()
     if message.text == "🔙 Back":
         await state.set_state(AdjustStates.quantity)
-        await message.answer("Enter Quantity:", reply_markup=back_kb())
+        await message.answer(_adj_qty_prompt(data["material"]), parse_mode="HTML", reply_markup=back_kb())
         return
     await state.update_data(reason=message.text.strip())
     data = await state.get_data()
+    material = data["material"]
     emoji = "➕" if data["adj_type"] == AdjustmentType.ADD.value else "➖"
     await state.set_state(AdjustStates.confirm)
-    await message.answer(f"📋 Confirm\nType: {emoji} {data['adj_type'].title()}\nQty: {fmt_kg(data['quantity'])}\nReason: {data['reason']}\nConfirm?", reply_markup=back_confirm_kb())
+    await message.answer(f"📋 Confirm Adjustment\n📦 Material: {M.name_with_unit(material)}\nType: {emoji} {data['adj_type'].title()}\n"
+                         f"Qty: {M.fmt_qty(data['quantity'], material)}\nReason: {data['reason']}\nConfirm?", reply_markup=back_confirm_kb())
 
 @router.message(AdjustStates.confirm)
 async def adjust_confirm(message: Message, state: FSMContext, db_user, bot):
@@ -270,18 +283,22 @@ async def adjust_confirm(message: Message, state: FSMContext, db_user, bot):
         return
     data = await state.get_data()
     await state.clear()
+    material = data["material"]
     try:
         async with AsyncSessionLocal() as session:
-            adj, new_stock = await add_adjustment(session, db_user.id, AdjustmentType(data["adj_type"]), data["quantity"], data["reason"])
-            await add_audit_log(session, message.from_user.id, "STOCK_ADJUSTED", f"Type: {data['adj_type']}, Qty: {data['quantity']} kg, Reason: {data['reason']}", user_id=db_user.id)
-        await message.answer(f"✅ Stock adjusted! New stock: {fmt_kg(new_stock)}", reply_markup=main_menu(db_user.role))
-        await check_and_send_low_stock_alert(bot, new_stock)
+            adj, new_stock = await add_adjustment(session, db_user.id, AdjustmentType(data["adj_type"]), data["quantity"], data["reason"], material)
+            await add_audit_log(session, message.from_user.id, "STOCK_ADJUSTED",
+                                f"Material: {M.label(material)}, Type: {data['adj_type']}, Qty: {M.fmt_qty(data['quantity'], material)}, Reason: {data['reason']}", user_id=db_user.id)
+        await message.answer(f"✅ {M.label(material)} adjusted! New {M.label(material)} balance: <b>{M.fmt_qty(new_stock, material)}</b>",
+                             parse_mode="HTML", reply_markup=main_menu(db_user.role))
+        await check_and_send_low_stock_alert(bot, new_stock, material)
     except Exception as e:
         await message.answer(f"❌ Error: {e}", reply_markup=main_menu(db_user.role))
 
 
-# ========== SET LOW STOCK ==========
+# ========== SET LOW STOCK (per material) ==========
 class SetLowStockStates(StatesGroup):
+    material = State()
     value = State()
 
 @router.message(Command("set_low_stock"))
@@ -290,22 +307,33 @@ async def cmd_set_low_stock(message: Message, state: FSMContext, db_user):
     if not _is_admin(db_user):
         await message.answer("❌ Admin only.")
         return
-    async with AsyncSessionLocal() as session:
-        current = await get_low_stock_threshold(session)
     await state.clear()
-    await state.set_state(SetLowStockStates.value)
-    await message.answer(f"Current threshold: {fmt_kg(current)}\nEnter new threshold in kg:", reply_markup=cancel_kb())
+    await state.set_state(SetLowStockStates.material)
+    await message.answer("🔔 Set minimum level — Select Material:", reply_markup=material_kb(back=False))
 
-@router.message(SetLowStockStates.value)
-async def set_low_stock_value(message: Message, state: FSMContext, db_user):
-    if message.text.startswith('/'):
-        await state.clear()
-        await message.answer("Cancelled.")
-        return
-    if message.text in ("❌ Cancel", "🔙 Back"):
+@router.message(SetLowStockStates.material)
+async def set_low_stock_material(message: Message, state: FSMContext, db_user):
+    if not message.text or message.text.startswith('/') or message.text in ("❌ Cancel", "🔙 Back"):
         await state.clear()
         await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
         return
+    material = M.material_from_text(message.text)
+    if not material:
+        await message.answer("⚠️ Choose a material using the buttons.", reply_markup=material_kb(back=False))
+        return
+    async with AsyncSessionLocal() as session:
+        current = await get_material_threshold(session, material)
+    await state.update_data(material=material)
+    await state.set_state(SetLowStockStates.value)
+    await message.answer(f"Current {M.label(material)} minimum: {M.fmt_qty(current, material)}\nEnter new minimum in {M.unit_word(material)}:", reply_markup=cancel_kb())
+
+@router.message(SetLowStockStates.value)
+async def set_low_stock_value(message: Message, state: FSMContext, db_user):
+    if not message.text or message.text.startswith('/') or message.text in ("❌ Cancel", "🔙 Back"):
+        await state.clear()
+        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
+        return
+    material = (await state.get_data())["material"]
     try:
         val = float(message.text.strip().replace(",",""))
         if val < 0: raise ValueError
@@ -314,9 +342,9 @@ async def set_low_stock_value(message: Message, state: FSMContext, db_user):
         return
     await state.clear()
     async with AsyncSessionLocal() as session:
-        await set_setting(session, "low_stock_threshold", str(val), updated_by=message.from_user.id)
-        await add_audit_log(session, message.from_user.id, "LOW_STOCK_THRESHOLD_SET", f"Threshold = {val} kg", user_id=db_user.id)
-    await message.answer(f"✅ Threshold set to {fmt_kg(val)}.", reply_markup=main_menu(db_user.role))
+        await set_setting(session, M.MATERIALS[material]["threshold_key"], str(val), updated_by=message.from_user.id)
+        await add_audit_log(session, message.from_user.id, "LOW_STOCK_THRESHOLD_SET", f"{M.label(material)} threshold = {M.fmt_qty(val, material)}", user_id=db_user.id)
+    await message.answer(f"✅ {M.label(material)} minimum set to {M.fmt_qty(val, material)}.", reply_markup=main_menu(db_user.role))
 
 
 # ========== ADD RECIPIENT ==========
@@ -476,114 +504,137 @@ async def audit_page_callback(callback: CallbackQuery, state: FSMContext):
     await show_audit_page(callback.message, page, state, callback_query=callback)
 
 
-# ========== CEMENT GRADE FACTORS ==========
+# ========== MIX DESIGN (all materials) ==========
 class CementFactorStates(StatesGroup):
     grade = State()
+    material = State()
     factor = State()
 
 @router.message(Command("cement_factors"))
+@router.message(Command("mix_design"))
 @router.message(F.text == "🧱 Cement Factors")
+@router.message(F.text == "🧪 Mix Design")
 async def cmd_cement_factors(message: Message, state: FSMContext, db_user):
     if not _is_admin(db_user):
         await message.answer("❌ Admin only.")
         return
     await state.clear()
     async with AsyncSessionLocal() as session:
-        factors = await get_active_cement_factors(session)
-    if factors:
-        lines = [f"• <b>{f.concrete_grade}</b>: {f.kg_per_m3:g} kg/m³" for f in factors]
-        body = "\n".join(lines)
+        design = await get_mix_design(session)
+        sg = await get_admixture_sg(session)
+    if not design:
+        body = "No mix design configured yet."
     else:
-        body = "No factors configured yet."
+        short = {"cement": "Cem", "sand": "Sand", "agg00": "#00", "agg01": "#01", "agg02": "#02", "admixture": "Adm"}
+        lines = []
+        for grade, d in design.items():
+            parts = [f"{short[m]} {d[m]['design']:g}" if m in d else f"{short[m]} —" for m in M.MATERIAL_KEYS]
+            lines.append(f"<b>{grade}</b>: " + " · ".join(parts))
+        body = "\n".join(lines)
     await message.answer(
-        "🧱 <b>Cement Consumption Factors</b>\n\n"
-        + body
-        + "\n\nUse /set_factor to add or update a grade factor.",
+        "🧪 <b>Approved Mix Design</b> (kg per m³)\n"
+        "Cem=Cement, #00/#01/#02=Aggregates, Adm=Admixture\n━━━━━━━━━━━━━━━━━━━━━━\n"
+        + body +
+        f"\n━━━━━━━━━━━━━━━━━━━━━━\nAdmixture is stocked in litres: kg ÷ {sg:g} (specific gravity).\n"
+        "Use ✏️ Set Mix Factor (/set_factor) to change an approved value.",
         parse_mode="HTML",
         reply_markup=main_menu(db_user.role)
     )
 
 @router.message(Command("set_factor"))
 @router.message(F.text == "✏️ Set Cement Factor")
+@router.message(F.text == "✏️ Set Mix Factor")
 async def cmd_set_factor(message: Message, state: FSMContext, db_user):
     if not _is_admin(db_user):
         await message.answer("❌ Admin only.")
         return
     await state.clear()
+    async with AsyncSessionLocal() as session:
+        grades = list((await get_mix_design(session)).keys()) or M.APPROVED_GRADES
     await state.set_state(CementFactorStates.grade)
     await message.answer(
-        "Enter the concrete grade (for example C25).\n"
-        "Only an active administrator can change these values.",
-        reply_markup=cancel_kb()
+        "Select or type the concrete grade (for example C25).\n"
+        "Only change values that have been approved.",
+        reply_markup=grade_kb(grades)
     )
 
 @router.message(CementFactorStates.grade)
 async def cement_factor_grade(message: Message, state: FSMContext, db_user):
-    if not _is_admin(db_user):
-        await state.clear()
-        await message.answer("❌ Admin only.")
-        return
-    if message.text in ("❌ Cancel", "🔙 Back"):
+    if not message.text or message.text in ("❌ Cancel", "🔙 Back") or message.text.startswith("/"):
         await state.clear()
         await message.answer("Cancelled.", reply_markup=main_menu(db_user.role))
         return
-    grade = message.text.strip().upper()
+    grade = message.text.strip().upper().replace("-", "")
     if not grade.startswith("C") or not grade[1:].isdigit():
         await message.answer("⚠️ Enter a grade such as C25.")
         return
     await state.update_data(grade=grade)
+    await state.set_state(CementFactorStates.material)
+    await message.answer(f"Grade <b>{grade}</b> — Select Material:", parse_mode="HTML", reply_markup=material_kb())
+
+@router.message(CementFactorStates.material)
+async def cement_factor_material(message: Message, state: FSMContext, db_user):
+    if not message.text or message.text == "❌ Cancel" or message.text.startswith("/"):
+        await state.clear()
+        await message.answer("Cancelled.", reply_markup=main_menu(db_user.role))
+        return
+    if message.text == "🔙 Back":
+        await cmd_set_factor(message, state, db_user)
+        return
+    material = M.material_from_text(message.text)
+    if not material:
+        await message.answer("⚠️ Choose a material using the buttons.", reply_markup=material_kb())
+        return
+    data = await state.get_data()
+    await state.update_data(material=material)
     await state.set_state(CementFactorStates.factor)
+    note = " (approved weight; the bot converts it to litres for stock)" if material == "admixture" else ""
     await message.answer(
-        f"Enter cement factor for <b>{grade}</b> in kg/m³.\n"
-        "Use the approved mix-design value. Enter a positive number.",
+        f"Enter <b>{M.label(material)}</b> for <b>{data['grade']}</b> in kg/m³{note}.",
         parse_mode="HTML",
         reply_markup=cancel_kb()
     )
 
 @router.message(CementFactorStates.factor)
 async def cement_factor_value(message: Message, state: FSMContext, db_user):
-    if not _is_admin(db_user):
-        await state.clear()
-        await message.answer("❌ Admin only.")
-        return
-    if message.text in ("❌ Cancel", "🔙 Back"):
+    if not message.text or message.text in ("❌ Cancel", "🔙 Back") or message.text.startswith("/"):
         await state.clear()
         await message.answer("Cancelled.", reply_markup=main_menu(db_user.role))
         return
+    data = await state.get_data()
+    material = data["material"]
     try:
         factor = float(message.text.strip().replace(",", ""))
-        if not 0 < factor <= 2000:
+        low = 0 if material != "cement" else 1e-9
+        if not low <= factor <= (2000 if material == "cement" else 3000):
             raise ValueError
     except ValueError:
-        await message.answer("⚠️ Enter a positive numeric value up to 2,000 kg/m³.")
+        await message.answer("⚠️ Enter a valid number in kg/m³.")
         return
-    data = await state.get_data()
     await state.clear()
     try:
         async with AsyncSessionLocal() as session:
-            old_value, current = await set_cement_grade_factor(
-                session, data["grade"], factor, message.from_user.id
-            )
+            old_value, current = await set_mix_factor(session, data["grade"], material, factor, message.from_user.id)
             previous_label = f"{old_value:g} kg/m³" if old_value is not None else "not configured"
             await add_audit_log(
                 session,
                 message.from_user.id,
-                "CEMENT_FACTOR_UPDATED",
-                f"{data['grade']}: {previous_label} -> {factor:g} kg/m³",
+                "MIX_FACTOR_UPDATED" if material != "cement" else "CEMENT_FACTOR_UPDATED",
+                f"{data['grade']} {M.label(material)}: {previous_label} -> {factor:g} kg/m³",
                 user_id=db_user.id
             )
         await message.answer(
-            f"✅ <b>{data['grade']} factor saved.</b>\n"
+            f"✅ <b>{data['grade']} {M.label(material)} saved.</b>\n"
             f"Previous: {previous_label}\n"
             f"Current: <b>{factor:g} kg/m³</b>\n\n"
-            "This change applies to future linked trips only. Historical records are not recalculated.",
+            "This change applies to future trips only. Historical records are not recalculated.",
             parse_mode="HTML",
             reply_markup=main_menu(db_user.role)
         )
     except Exception as exc:
-        logger.exception("Could not save cement grade factor")
+        logger.exception("Could not save mix factor")
         await message.answer(
-            f"❌ Could not save factor: {str(exc)}",
+            f"❌ Could not save value: {str(exc)}",
             reply_markup=main_menu(db_user.role)
         )
 

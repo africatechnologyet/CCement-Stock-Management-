@@ -233,6 +233,75 @@ def set_job_status(jid, status):
     db("UPDATE jobs SET status=%s,updated_at=NOW() WHERE id=%s", (status, jid))
     cdel("jobs_active","jobs_None")
 
+# Stocked materials: (key, stock_settings key, label, unit). Order = lock order.
+STOCK_MATERIALS = [
+    ("cement",    "current_stock",   "Cement",        "kg"),
+    ("sand",      "stock_sand",      "Sand",          "kg"),
+    ("agg00",     "stock_agg00",     "Aggregate #00", "kg"),
+    ("agg01",     "stock_agg01",     "Aggregate #01", "kg"),
+    ("agg02",     "stock_agg02",     "Aggregate #02", "kg"),
+    ("admixture", "stock_admixture", "Admixture",     "L"),
+]
+
+def _load_grade_design(cur, grade):
+    """Active approved mix design for one grade, in stock units per m³.
+
+    Admixture is approved in kg/m³ and stocked in litres (kg ÷ specific gravity).
+    """
+    g = grade.upper()
+    cur.execute(
+        f"SELECT id, kg_per_m3 FROM {CEMENT_SCHEMA}.cement_grade_factors "
+        "WHERE concrete_grade=%s AND is_active=TRUE "
+        "ORDER BY created_at DESC, id DESC LIMIT 1 FOR SHARE",
+        (g,)
+    )
+    row = cur.fetchone()
+    if not row:
+        raise ValueError(f"No active cement factor is configured for {g}. Ask a Cement Stock administrator.")
+    design = {"cement": {"id": row["id"], "per_m3": float(row["kg_per_m3"])}}
+    cur.execute(
+        f"SELECT DISTINCT ON (material) id, material, qty_per_m3 "
+        f"FROM {CEMENT_SCHEMA}.mix_design_factors "
+        "WHERE concrete_grade=%s AND is_active=TRUE "
+        "ORDER BY material, created_at DESC, id DESC",
+        (g,)
+    )
+    for r in cur.fetchall():
+        design[r["material"]] = {"id": r["id"], "per_m3": float(r["qty_per_m3"])}
+    missing = [lbl for mat, _k, lbl, _u in STOCK_MATERIALS if mat not in design]
+    if missing:
+        raise ValueError(f"Approved mix design for {g} is incomplete (missing: {', '.join(missing)}). Ask a Cement Stock administrator.")
+    cur.execute(f"SELECT value FROM {CEMENT_SCHEMA}.stock_settings WHERE key='admixture_specific_gravity'")
+    sg_row = cur.fetchone()
+    try:
+        sg = float(sg_row["value"]) if sg_row else 1.22
+    except (TypeError, ValueError):
+        sg = 1.22
+    if sg <= 0:
+        sg = 1.22
+    design["admixture"]["per_m3"] = design["admixture"]["per_m3"] / sg
+    return design
+
+def get_grades():
+    """Grade buttons: approved grades with a complete mix design (integrated mode)."""
+    if not CEMENT_INTEGRATION_ENABLED:
+        return CONCRETE_GRADES
+    try:
+        rows = db(
+            f"SELECT c.concrete_grade AS g FROM {CEMENT_SCHEMA}.cement_grade_factors c "
+            "WHERE c.is_active=TRUE AND "
+            f"(SELECT COUNT(DISTINCT m.material) FROM {CEMENT_SCHEMA}.mix_design_factors m "
+            "  WHERE m.concrete_grade=c.concrete_grade AND m.is_active=TRUE "
+            "  AND m.material IN ('sand','agg00','agg01','agg02','admixture')) = 5 "
+            "GROUP BY c.concrete_grade",
+            many=True
+        ) or []
+        grades = sorted({r["g"] for r in rows}, key=lambda g: (int(re.sub(r"\D", "", g) or 0), g))
+        return grades or CONCRETE_GRADES
+    except Exception:
+        log.exception("Could not load approved grades; using the built-in list")
+        return CONCRETE_GRADES
+
 def save_trip(uid, job, grade, plate, vol, source_message_id=None):
     if not CEMENT_INTEGRATION_ENABLED:
         db("INSERT INTO trips (user_id,job_name,concrete_grade,truck_plate,volume,logged_at) VALUES (%s,%s,%s,%s,%s,NOW())",
@@ -258,36 +327,32 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None):
                     conn.rollback()
                     return prior_trip["id"]
             cur.execute(
-                f"SELECT id, kg_per_m3 FROM {CEMENT_SCHEMA}.cement_grade_factors "
-                "WHERE concrete_grade=%s AND is_active=TRUE "
-                "ORDER BY created_at DESC, id DESC LIMIT 1 FOR SHARE",
-                (grade.upper(),)
-            )
-            factor = cur.fetchone()
-            if not factor:
-                raise ValueError(f"No active cement factor is configured for {grade}. Ask a Cement Stock administrator.")
-            cur.execute(
                 f"SELECT id FROM {CEMENT_SCHEMA}.users WHERE telegram_id=%s AND is_active=TRUE",
                 (uid,)
             )
             operator = cur.fetchone()
             if not operator:
                 raise ValueError("This Concrete Bot user must first be registered as an active Cement Stock user.")
-            quantity = float(vol) * float(factor["kg_per_m3"])
-            cur.execute(
-                f"SELECT value FROM {CEMENT_SCHEMA}.stock_settings "
-                "WHERE key='current_stock' FOR UPDATE"
-            )
-            stock_row = cur.fetchone()
-            if not stock_row:
-                raise ValueError("Cement stock has not been initialized.")
-            current_stock = float(stock_row["value"])
-            if quantity > current_stock:
-                raise ValueError(
-                    f"Insufficient cement stock. Available: {current_stock:,.2f} kg; "
-                    f"required: {quantity:,.2f} kg."
+            design = _load_grade_design(cur, grade)
+            # Lock every stock row in one fixed order, then check all balances
+            # before changing anything: a shortage in any material saves nothing.
+            balances = {}
+            for mat, stock_key, _label, _unit in STOCK_MATERIALS:
+                cur.execute(
+                    f"SELECT value FROM {CEMENT_SCHEMA}.stock_settings WHERE key=%s FOR UPDATE",
+                    (stock_key,)
                 )
-            new_stock = current_stock - quantity
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError(f"{_label} stock has not been initialized.")
+                balances[mat] = float(row["value"])
+            need = {mat: float(vol) * design[mat]["per_m3"] for mat, *_ in STOCK_MATERIALS}
+            short = [
+                f"{lbl}: needs {need[mat]:,.2f} {unit}, available {balances[mat]:,.2f} {unit}"
+                for mat, _k, lbl, unit in STOCK_MATERIALS if need[mat] > balances[mat] + 1e-9
+            ]
+            if short:
+                raise ValueError("Insufficient stock — " + "; ".join(short) + ".")
             cur.execute(
                 f"INSERT INTO trips "
                 "(user_id,job_name,concrete_grade,truck_plate,volume,logged_at,source_message_id) "
@@ -295,22 +360,36 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None):
                 (uid, job, grade, plate, vol, source_message_id)
             )
             trip_id = cur.fetchone()["id"]
-            cur.execute(
-                f"UPDATE {CEMENT_SCHEMA}.stock_settings "
-                "SET value=%s, updated_at=NOW() WHERE key='current_stock'",
-                (str(new_stock),)
-            )
-            cur.execute(
-                f"INSERT INTO {CEMENT_SCHEMA}.consumption "
-                "(operator_id,quantity_kg,cubic_meters,kg_per_m3,project_name,"
-                "concrete_grade,stock_after,note,source_system,source_trip_id,"
-                "factor_version_id,timestamp) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())",
-                (operator["id"], quantity, vol, float(factor["kg_per_m3"]),
-                 job, grade.upper(), new_stock,
-                 f"Automatic deduction from Concrete Logistics trip #{trip_id}",
-                 "concrete-bot", trip_id, factor["id"])
-            )
+            note = f"Automatic deduction from Concrete Logistics trip #{trip_id}"
+            for mat, stock_key, _label, _unit in STOCK_MATERIALS:
+                new_stock = balances[mat] - need[mat]
+                cur.execute(
+                    f"UPDATE {CEMENT_SCHEMA}.stock_settings "
+                    "SET value=%s, updated_at=NOW() WHERE key=%s",
+                    (str(new_stock), stock_key)
+                )
+                if mat == "cement":
+                    cur.execute(
+                        f"INSERT INTO {CEMENT_SCHEMA}.consumption "
+                        "(operator_id,quantity_kg,cubic_meters,kg_per_m3,project_name,"
+                        "concrete_grade,stock_after,note,source_system,source_trip_id,"
+                        "factor_version_id,timestamp) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())",
+                        (operator["id"], need[mat], vol, design[mat]["per_m3"],
+                         job, grade.upper(), new_stock, note,
+                         "concrete-bot", trip_id, design[mat]["id"])
+                    )
+                else:
+                    cur.execute(
+                        f"INSERT INTO {CEMENT_SCHEMA}.material_consumption "
+                        "(operator_id,material,quantity,qty_per_m3,cubic_meters,project_name,"
+                        "concrete_grade,stock_after,note,source_system,source_trip_id,"
+                        "factor_version_id,timestamp) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())",
+                        (operator["id"], mat, need[mat], design[mat]["per_m3"], vol,
+                         job, grade.upper(), new_stock, note,
+                         "concrete-bot", trip_id, design[mat]["id"])
+                    )
         conn.commit()
         cdel_prefix("trips_","summary_","breakdown_")
         return trip_id
@@ -490,7 +569,7 @@ def kb_trucks():
 
 def kb_grades():
     rows=[]; row=[]
-    for i,g in enumerate(CONCRETE_GRADES,1):
+    for i,g in enumerate(get_grades(),1):
         row.append(InlineKeyboardButton(g,callback_data=f"grade_{g}"))
         if i%3==0: rows.append(row); row=[]
     if row: rows.append(row)
@@ -905,9 +984,9 @@ async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     try:
         trip_id = save_trip(update.effective_user.id,job,grade,plate,vol,update.message.message_id)
     except Exception as exc:
-        log.exception("Trip save / cement deduction failed")
+        log.exception("Trip save / material deduction failed")
         await update.message.reply_text(
-            f"❌ Trip was not saved. No cement was deducted.\n\n{exc}\n\n"
+            f"❌ Trip was not saved. No materials were deducted.\n\n{exc}\n\n"
             "Please resolve the issue and submit the volume again.",
             reply_markup=kb_back()
         )
