@@ -7,7 +7,7 @@ import pytz
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment
 from database.models import UserRole
-from database.queries import AsyncSessionLocal, get_daily_summary, get_monthly_summary, get_monthly_details, get_material_period_summary, get_all_stocks
+from database.queries import AsyncSessionLocal, get_period_cubic_meters, get_daily_summary, get_monthly_summary, get_monthly_details, get_material_period_summary, get_all_stocks
 from utils import materials as M
 from utils.ui_style import (
     MATERIAL_SHORT, btn, error, kb, m3, nav_buttons, row, screen, show, status_dot, stock_level,
@@ -36,7 +36,7 @@ async def daily_screen(target):
     start_utc = TZ.localize(start_local).astimezone(pytz.UTC).replace(tzinfo=None)
     end_utc = TZ.localize(end_local).astimezone(pytz.UTC).replace(tzinfo=None)
     async with AsyncSessionLocal() as session:
-        summary = await get_daily_summary(session, start_utc, end_utc)
+        poured_m3 = await get_period_cubic_meters(session, start_utc, end_utc)
         per_mat = await get_material_period_summary(session, start_utc, end_utc)
         stocks = await get_all_stocks(session)
 
@@ -54,7 +54,7 @@ async def daily_screen(target):
             any_adj = True
             adj_rows.append(row(None, f"{name:<8}{d['adjusted_add']:>9,.0f}{d['adjusted_deduct']:>9,.0f}"))
 
-    poured = table([row("🏗️", f"{'Poured':<10}{m3(summary['cubic_meters']):>14}")])
+    poured = table([row("🏗️", f"{'Poured':<10}{m3(poured_m3):>14}")])
     body = (f"{poured}\n<b>🚛 Received and used</b>\n{table(moves)}\n"
             + (f"<b>⚙️ Adjustments</b>\n{table(adj_rows)}\n" if any_adj else "")
             + f"<b>📦 Balance</b>\n{table(bal)}\n"

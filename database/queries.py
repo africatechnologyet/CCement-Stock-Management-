@@ -128,9 +128,22 @@ async def get_material_threshold(session, material):
         return float(v)
     return config.DEFAULT_LOW_STOCK_KG if material == "cement" else M.DEFAULT_THRESHOLDS[material]
 
+async def get_settings_map(session, keys):
+    """Read many settings in one query."""
+    rows = (await session.execute(select(StockSettings.key, StockSettings.value).where(StockSettings.key.in_(list(keys))))).all()
+    return {k: v for k, v in rows}
+
 async def get_all_stocks(session):
-    """{material: (balance, minimum level)} in display order."""
-    return {m: (await get_material_stock(session, m), await get_material_threshold(session, m)) for m in M.MATERIAL_KEYS}
+    """{material: (balance, minimum level)} in display order — one query."""
+    keys = [M.MATERIALS[m][k] for m in M.MATERIAL_KEYS for k in ("stock_key", "threshold_key")]
+    vals = await get_settings_map(session, keys)
+    out = {}
+    for m in M.MATERIAL_KEYS:
+        stock = vals.get(M.MATERIALS[m]["stock_key"])
+        thr = vals.get(M.MATERIALS[m]["threshold_key"])
+        default = config.DEFAULT_LOW_STOCK_KG if m == "cement" else M.DEFAULT_THRESHOLDS[m]
+        out[m] = (float(stock) if stock else 0.0, float(thr) if thr else default)
+    return out
 
 async def get_admixture_sg(session):
     v = await get_setting(session, M.ADMIXTURE_SG_KEY)
@@ -441,7 +454,7 @@ async def get_producible_volumes(session):
     Returns (rows, stocks) where rows = [(grade, m3, limiting_material)].
     A material with zero dosage for a grade never limits it.
     """
-    stocks = {m: await get_material_stock(session, m) for m in M.MATERIAL_KEYS}
+    stocks = {m: v[0] for m, v in (await get_all_stocks(session)).items()}
     rows = []
     for grade, d in (await get_mix_design(session)).items():
         if not all(m in d for m in M.MATERIAL_KEYS):
@@ -478,26 +491,39 @@ async def get_monthly_summary(session, year, month):
     cur = await get_current_stock(session)
     return {"year":year,"month":month,"received":r,"consumed":c,"cubic_meters":m3,"adjusted_add":add_adj,"adjusted_deduct":sub_adj,"closing_stock":cur}
 
+async def get_period_cubic_meters(session, start, end):
+    return (await session.scalar(select(func.sum(CementConsumption.cubic_meters)).where(and_(
+        CementConsumption.timestamp >= start, CementConsumption.timestamp < end)))) or 0.0
+
 async def get_material_period_summary(session, start, end):
-    """{material: {received, consumed, adjusted_add, adjusted_deduct, closing}} for [start, end)."""
+    """{material: {received, consumed, adjusted_add, adjusted_deduct, closing}} for [start, end).
+
+    Four grouped queries plus one settings read, whatever the number of materials.
+    """
+    rec = dict((await session.execute(
+        select(CementReceipt.material, func.sum(CementReceipt.quantity_kg))
+        .where(and_(CementReceipt.timestamp >= start, CementReceipt.timestamp < end))
+        .group_by(CementReceipt.material))).all())
+    cem = (await session.scalar(select(func.sum(CementConsumption.quantity_kg)).where(and_(
+        CementConsumption.timestamp >= start, CementConsumption.timestamp < end)))) or 0.0
+    used = dict((await session.execute(
+        select(MaterialConsumption.material, func.sum(MaterialConsumption.quantity))
+        .where(and_(MaterialConsumption.timestamp >= start, MaterialConsumption.timestamp < end))
+        .group_by(MaterialConsumption.material))).all())
+    adj = {}
+    for mat, typ, total in (await session.execute(
+            select(StockAdjustment.material, StockAdjustment.adjustment_type, func.sum(StockAdjustment.quantity_kg))
+            .where(and_(StockAdjustment.timestamp >= start, StockAdjustment.timestamp < end))
+            .group_by(StockAdjustment.material, StockAdjustment.adjustment_type))).all():
+        adj[(mat, typ)] = total or 0.0
+    stocks = await get_all_stocks(session)
     out = {}
     for mat in M.MATERIAL_KEYS:
-        rec = (await session.scalar(select(func.sum(CementReceipt.quantity_kg)).where(and_(
-            CementReceipt.material == mat, CementReceipt.timestamp >= start, CementReceipt.timestamp < end)))) or 0.0
-        if mat == "cement":
-            con = (await session.scalar(select(func.sum(CementConsumption.quantity_kg)).where(and_(
-                CementConsumption.timestamp >= start, CementConsumption.timestamp < end)))) or 0.0
-        else:
-            con = (await session.scalar(select(func.sum(MaterialConsumption.quantity)).where(and_(
-                MaterialConsumption.material == mat, MaterialConsumption.timestamp >= start, MaterialConsumption.timestamp < end)))) or 0.0
-        adds = (await session.scalar(select(func.sum(StockAdjustment.quantity_kg)).where(and_(
-            StockAdjustment.material == mat, StockAdjustment.adjustment_type == AdjustmentType.ADD,
-            StockAdjustment.timestamp >= start, StockAdjustment.timestamp < end)))) or 0.0
-        subs = (await session.scalar(select(func.sum(StockAdjustment.quantity_kg)).where(and_(
-            StockAdjustment.material == mat, StockAdjustment.adjustment_type == AdjustmentType.DEDUCT,
-            StockAdjustment.timestamp >= start, StockAdjustment.timestamp < end)))) or 0.0
-        out[mat] = {"received": rec, "consumed": con, "adjusted_add": adds, "adjusted_deduct": subs,
-                    "closing": await get_material_stock(session, mat)}
+        out[mat] = {"received": rec.get(mat) or 0.0,
+                    "consumed": cem if mat == "cement" else (used.get(mat) or 0.0),
+                    "adjusted_add": adj.get((mat, AdjustmentType.ADD), 0.0),
+                    "adjusted_deduct": adj.get((mat, AdjustmentType.DEDUCT), 0.0),
+                    "closing": stocks[mat][0]}
     return out
 
 async def get_monthly_details(session, year, month):

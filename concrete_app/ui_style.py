@@ -105,7 +105,9 @@ def keyboard(rows) -> InlineKeyboardMarkup:
 
 
 def error(reason: str, action: str) -> str:
-    return f"❌ <b>{safe(reason)}</b>\n<i>{safe(action)}</i>"
+    """❌ short reason (bold) + what to do (italic), wrapped to phone width."""
+    import textwrap
+    return f"❌ <b>{safe(reason)}</b>\n<i>" + "\n".join(safe(l) for l in textwrap.wrap(action, MAX_LINE)) + "</i>"
 
 
 def success(summary: str) -> str:

@@ -215,10 +215,16 @@ def cdel_prefix(*ps):
 # ─────────────────────────────────────────────
 # DATA LAYER
 # ─────────────────────────────────────────────
+# Role read by the authorization gate for the update being handled right now.
+# Updates are processed one at a time, so this is never shared between updates.
+_UPDATE_ROLE = {"uid": None, "role": None}
+
 def get_role(uid) -> Optional[str]:
     """Read live Cement access; never trust a separate Concrete user table/cache."""
     if not CEMENT_INTEGRATION_ENABLED:
         return None
+    if _UPDATE_ROLE["uid"] == uid:
+        return _UPDATE_ROLE["role"]
     row = db(
         f'SELECT role FROM "{CEMENT_SCHEMA}".users '
         "WHERE telegram_id=%s AND is_active=TRUE",
@@ -700,9 +706,11 @@ TRIP_CALLBACK_PREFIXES = ("log_trip", "tj_", "grade_", "tp_", "plate_", "vol_", 
 
 async def authorization_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    _UPDATE_ROLE["uid"] = None          # fresh database read for every update
     if user is None:
         raise ApplicationHandlerStop
     role = get_role(user.id)
+    _UPDATE_ROLE.update(uid=user.id, role=role)
     msg = update.effective_message
     log.warning(f"Update from {user.id} role={role}: "
                 f"{(update.callback_query.data if update.callback_query else (msg.text if msg and msg.text else ''))[:40]!r}")
@@ -1559,7 +1567,7 @@ def main():
     else:
         # Fallback to polling for local dev
         log.warning("Starting polling (local mode)…")
-        app.run_polling(poll_interval=1.0, timeout=30, drop_pending_updates=True, stop_signals=None)
+        app.run_polling(poll_interval=0.0, timeout=30, drop_pending_updates=False, stop_signals=None)
 
 if __name__=="__main__":
     main()
