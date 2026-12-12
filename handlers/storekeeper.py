@@ -43,48 +43,49 @@ async def cmd_receive(message: Message, state: FSMContext, db_user):
         await message.answer("❌ Access denied.")
         return
     await state.clear()
-    await state.set_state(ReceiptStates.supplier)
-    await message.answer("📥 New Receipt\nStep 1/4 — Supplier Name:", reply_markup=cancel_kb())
-
-@router.message(ReceiptStates.supplier)
-async def receive_supplier(message: Message, state: FSMContext, db_user):
-    if not message.text or message.text == "❌ Cancel":
-        await state.clear()
-        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
-        return
-    await state.update_data(supplier=message.text.strip())
-    await state.set_state(ReceiptStates.truck)
-    await message.answer("Step 2/4 — Truck Number:", reply_markup=back_kb())
-
-@router.message(ReceiptStates.truck)
-async def receive_truck(message: Message, state: FSMContext, db_user):
-    if not message.text or message.text == "❌ Cancel":
-        await state.clear()
-        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
-        return
-    if message.text == "🔙 Back":
-        await state.set_state(ReceiptStates.supplier)
-        await message.answer("Step 1/4 — Supplier Name:", reply_markup=cancel_kb())
-        return
-    await state.update_data(truck=message.text.strip())
     await state.set_state(ReceiptStates.material)
-    await message.answer("Step 3/4 — Select Material:", reply_markup=material_kb())
+    await message.answer("📥 New Receipt\nStep 1/4 — Select Material:", reply_markup=material_kb(back=False))
 
 @router.message(ReceiptStates.material)
 async def receive_material(message: Message, state: FSMContext, db_user):
+    if not message.text or message.text.startswith('/') or message.text in ("❌ Cancel", "🔙 Back"):
+        await state.clear()
+        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
+        return
+    material = M.material_from_text(message.text)
+    if not material:
+        await message.answer("⚠️ Choose a material using the buttons.", reply_markup=material_kb(back=False))
+        return
+    await state.update_data(material=material)
+    await state.set_state(ReceiptStates.supplier)
+    await message.answer(f"📦 {M.name_with_unit(material)}\nStep 2/4 — Supplier Name:", reply_markup=back_kb())
+
+@router.message(ReceiptStates.supplier)
+async def receive_supplier(message: Message, state: FSMContext, db_user):
     if not message.text or message.text.startswith('/') or message.text == "❌ Cancel":
         await state.clear()
         await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
         return
     if message.text == "🔙 Back":
-        await state.set_state(ReceiptStates.truck)
-        await message.answer("Step 2/4 — Truck Number:", reply_markup=back_kb())
+        await state.set_state(ReceiptStates.material)
+        await message.answer("Step 1/4 — Select Material:", reply_markup=material_kb(back=False))
         return
-    material = M.material_from_text(message.text)
-    if not material:
-        await message.answer("⚠️ Choose a material using the buttons.", reply_markup=material_kb())
+    await state.update_data(supplier=message.text.strip())
+    await state.set_state(ReceiptStates.truck)
+    await message.answer("Step 3/4 — Truck Plate Number:", reply_markup=back_kb())
+
+@router.message(ReceiptStates.truck)
+async def receive_truck(message: Message, state: FSMContext, db_user):
+    if not message.text or message.text.startswith('/') or message.text == "❌ Cancel":
+        await state.clear()
+        await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
         return
-    await state.update_data(material=material)
+    if message.text == "🔙 Back":
+        await state.set_state(ReceiptStates.supplier)
+        await message.answer("Step 2/4 — Supplier Name:", reply_markup=back_kb())
+        return
+    await state.update_data(truck=message.text.strip().upper())
+    material = (await state.get_data())["material"]
     await state.set_state(ReceiptStates.quantity)
     await message.answer(_qty_prompt(material), parse_mode="HTML", reply_markup=back_kb())
 
@@ -95,8 +96,8 @@ async def receive_quantity(message: Message, state: FSMContext, db_user):
         await message.answer("🏠 Main Menu", reply_markup=main_menu(db_user.role))
         return
     if message.text == "🔙 Back":
-        await state.set_state(ReceiptStates.material)
-        await message.answer("Step 3/4 — Select Material:", reply_markup=material_kb())
+        await state.set_state(ReceiptStates.truck)
+        await message.answer("Step 3/4 — Truck Plate Number:", reply_markup=back_kb())
         return
     data = await state.get_data()
     material = data["material"]
