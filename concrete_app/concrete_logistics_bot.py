@@ -577,6 +577,11 @@ def kb_grades():
     if row: rows.append(row)
     return InlineKeyboardMarkup(rows)
 
+def kb_volumes():
+    vols=["3","4","5","6","7","8","9","10","12"]
+    rows=[[InlineKeyboardButton(f"{v} m³",callback_data=f"vol_{v}") for v in vols[i:i+3]] for i in range(0,len(vols),3)]
+    return InlineKeyboardMarkup(rows)
+
 def kb_confirm():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Yes, correct",callback_data="plate_yes")],
@@ -597,7 +602,7 @@ ADMIN_CALLBACK_PREFIXES = (
     "complete_job", "cancel_job", "do_complete_", "do_cancel_",
     "delete_reports_menu", "delask_", "deldo_",
 )
-TRIP_CALLBACK_PREFIXES = ("log_trip", "tj_", "grade_", "tp_", "plate_")
+TRIP_CALLBACK_PREFIXES = ("log_trip", "tj_", "grade_", "tp_", "plate_", "vol_")
 
 async def authorization_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -969,37 +974,51 @@ async def conv_trip_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             parse_mode="Markdown",reply_markup=InlineKeyboardMarkup(kb))
         return ASK_PLATE
     await q.message.reply_text(
-        f"📦 *Step 4/4 — Enter Volume (m³):*\n"
-        f"🏗️ `{context.user_data['job']}` | 🧱 `{context.user_data['grade']}` | 🚛 `{context.user_data['plate']}`",
-        parse_mode="Markdown")
+        f"📦 *Step 4/4 — Volume (m³):*\n"
+        f"🏗️ `{context.user_data['job']}` | 🧱 `{context.user_data['grade']}` | 🚛 `{context.user_data['plate']}`\n\n"
+        "Tap a volume below, or *type the number and press send* (e.g. 7.5).",
+        parse_mode="Markdown", reply_markup=kb_volumes())
     return ASK_VOLUME
 
 async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    if q:
+        await q.answer()
+        reply = q.message.reply_text
+        raw = q.data.replace("vol_", "")
+        source_id = q.message.message_id  # one save per volume prompt, even if tapped twice
+    else:
+        reply = update.message.reply_text
+        raw = update.message.text.strip().replace(",", ".")
+        source_id = update.message.message_id
     if get_role(update.effective_user.id) not in ("admin", "operator"):
-        await update.message.reply_text("🚫 Trip entry permission was removed. This operation was cancelled.")
+        await reply("🚫 Trip entry permission was removed. This operation was cancelled.")
         context.user_data.clear()
         return ConversationHandler.END
+    if "job" not in context.user_data:
+        await reply("⚠️ This trip was interrupted. Please tap Log Trip and start again.", reply_markup=kb_back())
+        return ConversationHandler.END
     try:
-        vol=float(update.message.text.strip())
+        vol=float(raw.lower().replace("m3","").replace("m³","").strip())
         if vol<=0: raise ValueError
     except ValueError:
-        await update.message.reply_text("❌ Enter a valid positive number (e.g. 7.5)")
+        await reply("❌ Enter a valid positive number (e.g. 7.5)", reply_markup=kb_volumes())
         return ASK_VOLUME
     job=context.user_data["job"]; grade=context.user_data["grade"]; plate=context.user_data["plate"]
     log.warning(f"Trip submit: user={update.effective_user.id} job={job} grade={grade} plate={plate} vol={vol}")
     try:
-        trip_id = await asyncio.to_thread(save_trip, update.effective_user.id,job,grade,plate,vol,update.message.message_id)
+        trip_id = await asyncio.to_thread(save_trip, update.effective_user.id,job,grade,plate,vol,source_id)
         log.warning(f"Trip saved: id={trip_id}")
     except Exception as exc:
         log.exception("Trip save / material deduction failed")
-        await update.message.reply_text(
+        await reply(
             f"❌ Trip was not saved. No materials were deducted.\n\n{exc}\n\n"
             "Please resolve the issue and submit the volume again.",
             reply_markup=kb_back()
         )
         return ASK_VOLUME
     context.user_data.clear()
-    await update.message.reply_text(
+    await reply(
         f"✅ *Trip Saved!*\n"
         f"📍 `{job}`\n"
         f"🧱 `{grade}`  🚛 `{plate}`  📦 `{vol} m³`\n"
@@ -1164,7 +1183,8 @@ def main():
             ASK_PLATE:        [CallbackQueryHandler(conv_trip_plate_list,  pattern="^tp_")],
             ASK_PLATE_MANUAL: [MessageHandler(filters.TEXT&~filters.COMMAND,conv_trip_plate_manual)],
             CONFIRM_TRIP:     [CallbackQueryHandler(conv_trip_confirm,     pattern="^plate_(yes|no)$")],
-            ASK_VOLUME:       [MessageHandler(filters.TEXT&~filters.COMMAND,conv_trip_volume)],
+            ASK_VOLUME:       [MessageHandler(filters.TEXT&~filters.COMMAND,conv_trip_volume),
+                               CallbackQueryHandler(conv_trip_volume, pattern="^vol_")],
         },
         fallbacks=[CommandHandler("cancel",conv_cancel)],
         allow_reentry=True,
