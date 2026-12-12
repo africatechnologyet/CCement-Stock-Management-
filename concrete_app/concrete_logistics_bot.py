@@ -37,6 +37,14 @@ CONCRETE_GRADES = [
     "C25","C30","C35","C40","C45","C50"
 ]
 
+# Dates in jobs and reports follow the plant's local day (Addis Ababa by default).
+LOCAL_TZ = os.environ.get("TIMEZONE", "Africa/Addis_Ababa")
+if re.fullmatch(r"[A-Za-z_]+(/[A-Za-z_+-]+)*", LOCAL_TZ):
+    os.environ["TZ"] = LOCAL_TZ
+    time.tzset()
+else:
+    LOCAL_TZ = "UTC"
+
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.WARNING)
 log = logging.getLogger(__name__)
 
@@ -79,8 +87,10 @@ def get_pool():
             finally:
                 bootstrap.close()
             dsn = psycopg2.extensions.make_dsn(
-                DATABASE_URL, options=f"-c search_path={DB_SCHEMA}"
+                DATABASE_URL, options=f"-c search_path={DB_SCHEMA} -c timezone={LOCAL_TZ}"
             )
+        else:
+            dsn = psycopg2.extensions.make_dsn(DATABASE_URL, options=f"-c timezone={LOCAL_TZ}")
         _pool = psycopg2.pool.ThreadedConnectionPool(1, 10, dsn)
     return _pool
 
@@ -159,6 +169,16 @@ def init_db():
                     WHERE source_message_id IS NOT NULL;
                 """)
                 conn.commit()
+            # Each trip belongs to one job by ID, so jobs with the same name stay separate.
+            cur.execute("""
+                ALTER TABLE trips ADD COLUMN IF NOT EXISTS job_id BIGINT;
+                UPDATE trips t SET job_id = (
+                    SELECT j.id FROM jobs j WHERE j.name = t.job_name
+                    ORDER BY (j.created_at <= t.logged_at) DESC, j.created_at DESC, j.id DESC LIMIT 1
+                ) WHERE t.job_id IS NULL;
+                CREATE INDEX IF NOT EXISTS idx_trips_job_id ON trips(job_id);
+            """)
+            conn.commit()
             # Indexes after columns exist
             cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_trips_logged ON trips(logged_at);
@@ -222,12 +242,29 @@ def get_jobs(status=None):
             if status else db("SELECT * FROM jobs ORDER BY created_at DESC", many=True)) or []
     cset(k, rows); return rows
 
+def fmt_day(d):
+    """Dates shown as e.g. Dec 13/2026."""
+    if d is None: return ""
+    if isinstance(d, datetime): d = d.date()
+    return d.strftime("%b %d/%Y")
+
+def job_label(j):
+    """Unique job display: '#7 Adonay — Dec 13/2026' (ID + start date)."""
+    if not j: return "Unknown job"
+    return f"#{j['id']} {j['name']} — {fmt_day(j.get('created_at'))}"
+
+def trip_job_label(t):
+    if t.get("job_id"):
+        return f"#{t['job_id']} {t['job_name']} — {fmt_day(t.get('job_created'))}"
+    return t["job_name"]
+
 def get_job(jid):
     return db("SELECT * FROM jobs WHERE id=%s", (jid,), one=True)
 
 def add_job(name):
-    db("INSERT INTO jobs (name, status, created_at) VALUES (%s, 'active', NOW())", (name,))
+    row = db("INSERT INTO jobs (name, status, created_at) VALUES (%s, 'active', NOW()) RETURNING *", (name,), one=True)
     cdel("jobs_active","jobs_None")
+    return row
 
 def set_job_status(jid, status):
     db("UPDATE jobs SET status=%s,updated_at=NOW() WHERE id=%s", (status, jid))
@@ -302,10 +339,11 @@ def get_grades():
         log.exception("Could not load approved grades; using the built-in list")
         return CONCRETE_GRADES
 
-def save_trip(uid, job, grade, plate, vol, source_message_id=None):
+def save_trip(uid, job, grade, plate, vol, source_message_id=None, job_id=None, project_label=None):
+    project_label = project_label or job
     if not CEMENT_INTEGRATION_ENABLED:
-        db("INSERT INTO trips (user_id,job_name,concrete_grade,truck_plate,volume,logged_at) VALUES (%s,%s,%s,%s,%s,NOW())",
-           (uid, job, grade, plate, vol))
+        db("INSERT INTO trips (user_id,job_name,concrete_grade,truck_plate,volume,logged_at,job_id) VALUES (%s,%s,%s,%s,%s,NOW(),%s)",
+           (uid, job, grade, plate, vol, job_id))
         cdel_prefix("trips_","summary_","breakdown_")
         return None
 
@@ -357,9 +395,9 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None):
                 raise ValueError("Insufficient stock — " + "; ".join(short) + ".")
             cur.execute(
                 f"INSERT INTO trips "
-                "(user_id,job_name,concrete_grade,truck_plate,volume,logged_at,source_message_id) "
-                "VALUES (%s,%s,%s,%s,%s,NOW(),%s) RETURNING id",
-                (uid, job, grade, plate, vol, source_message_id)
+                "(user_id,job_name,concrete_grade,truck_plate,volume,logged_at,source_message_id,job_id) "
+                "VALUES (%s,%s,%s,%s,%s,NOW(),%s,%s) RETURNING id",
+                (uid, job, grade, plate, vol, source_message_id, job_id)
             )
             trip_id = cur.fetchone()["id"]
             note = f"Automatic deduction from Concrete Logistics trip #{trip_id}"
@@ -367,7 +405,7 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None):
                 new_stock = balances[mat] - need[mat]
                 cur.execute(
                     f"UPDATE {CEMENT_SCHEMA}.stock_settings "
-                    "SET value=%s, updated_at=NOW() WHERE key=%s",
+                    "SET value=%s, updated_at=(NOW() AT TIME ZONE 'UTC') WHERE key=%s",
                     (str(new_stock), stock_key)
                 )
                 if mat == "cement":
@@ -376,9 +414,9 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None):
                         "(operator_id,quantity_kg,cubic_meters,kg_per_m3,project_name,"
                         "concrete_grade,stock_after,note,source_system,source_trip_id,"
                         "factor_version_id,timestamp) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())",
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,(NOW() AT TIME ZONE 'UTC'))",
                         (operator["id"], need[mat], vol, design[mat]["per_m3"],
-                         job, grade.upper(), new_stock, note,
+                         project_label, grade.upper(), new_stock, note,
                          "concrete-bot", trip_id, design[mat]["id"])
                     )
                 else:
@@ -387,9 +425,9 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None):
                         "(operator_id,material,quantity,qty_per_m3,cubic_meters,project_name,"
                         "concrete_grade,stock_after,note,source_system,source_trip_id,"
                         "factor_version_id,timestamp) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())",
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,(NOW() AT TIME ZONE 'UTC'))",
                         (operator["id"], mat, need[mat], design[mat]["per_m3"], vol,
-                         job, grade.upper(), new_stock, note,
+                         project_label, grade.upper(), new_stock, note,
                          "concrete-bot", trip_id, design[mat]["id"])
                     )
         conn.commit()
@@ -400,6 +438,12 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None):
         raise
     finally:
         get_pool().putconn(conn)
+
+def period_dates(period):
+    t = date.today()
+    if period == "daily":  return t, t
+    if period == "weekly": return t - timedelta(days=t.weekday()), t
+    return t.replace(day=1), t
 
 def _range(period):
     t = date.today()
@@ -413,7 +457,8 @@ def fetch_trips(period):
     k = f"trips_{period}_{date.today()}"
     if cget(k): return cget(k)
     wh, p = _range(period)
-    rows = db(f"SELECT * FROM trips WHERE {wh} ORDER BY logged_at DESC", p, many=True) or []
+    rows = db(f"SELECT t.*, j.created_at AS job_created FROM trips t "
+              f"LEFT JOIN jobs j ON j.id = t.job_id WHERE {wh} ORDER BY t.logged_at DESC", p, many=True) or []
     cset(k, rows); return rows
 
 def delete_trips(period):
@@ -426,20 +471,21 @@ def delete_trips(period):
     cdel_prefix("trips_","summary_","breakdown_")
     return n or 0
 
-def job_summary(name):
-    k = f"summary_{name}"
+def job_summary(jid):
+    k = f"summary_{jid}"
     if cget(k): return cget(k)
-    row = db("SELECT COUNT(*) AS trips, COALESCE(SUM(volume),0) AS vol FROM trips WHERE job_name=%s",
-             (name,), one=True) or {"trips":0,"vol":0}
+    row = db("SELECT COUNT(*) AS trips, COALESCE(SUM(volume),0) AS vol, "
+             "MIN(logged_at) AS first_trip, MAX(logged_at) AS last_trip FROM trips WHERE job_id=%s",
+             (jid,), one=True) or {"trips":0,"vol":0}
     cset(k, row); return row
 
-def grade_breakdown(name):
-    k = f"breakdown_{name}"
+def grade_breakdown(jid):
+    k = f"breakdown_{jid}"
     if cget(k) is not None: return cget(k)
     rows = db("""SELECT concrete_grade, COALESCE(SUM(volume),0) AS vol, COUNT(*) AS trips
-                 FROM trips WHERE job_name=%s AND concrete_grade!=''
+                 FROM trips WHERE job_id=%s AND concrete_grade!=''
                  GROUP BY concrete_grade ORDER BY vol DESC""",
-              (name,), many=True) or []
+              (jid,), many=True) or []
     cset(k, rows); return rows
 
 
@@ -455,19 +501,17 @@ def set_user_role(uid, role):
 # REPORTS
 # ─────────────────────────────────────────────
 def plabel(p):
-    t = date.today()
-    if p=="daily":  return f"Daily — {t.strftime('%b %d, %Y')}"
-    if p=="weekly":
-        m = t-timedelta(days=t.weekday())
-        return f"Week {m.strftime('%b %d')}–{(m+timedelta(6)).strftime('%b %d, %Y')}"
-    return f"Month of {t.strftime('%B %Y')}"
+    a, b = period_dates(p)
+    if p=="daily":  return f"Daily Report — {fmt_day(a)}"
+    if p=="weekly": return f"Weekly Report — {fmt_day(a)} to {fmt_day(b)}"
+    return f"Monthly Report — {fmt_day(a)} to {fmt_day(b)}"
 
 def text_report(period):
     trips = fetch_trips(period)
     if not trips: return f"📋 *{plabel(period)}*\n\n_No trips recorded._"
     jobs:dict={}; trucks:dict={}; grades:dict={}
     for t in trips:
-        j=t["job_name"]; p=t["truck_plate"]
+        j=trip_job_label(t); p=t["truck_plate"]
         g=t.get("concrete_grade") or "N/A"; v=float(t["volume"])
         for d,key in [(jobs,j),(trucks,p),(grades,g)]:
             if key not in d: d[key]=[0.0,0]
@@ -477,7 +521,7 @@ def text_report(period):
     medals=["🥇","🥈","🥉"]
     job_grades={}
     for t in trips:
-        j2=t["job_name"]; g2=t.get("concrete_grade") or "N/A"; v2=float(t["volume"])
+        j2=trip_job_label(t); g2=t.get("concrete_grade") or "N/A"; v2=float(t["volume"])
         if j2 not in job_grades: job_grades[j2]={}
         if g2 not in job_grades[j2]: job_grades[j2][g2]=[0.0,0]
         job_grades[j2][g2][0]+=v2; job_grades[j2][g2][1]+=1
@@ -494,8 +538,15 @@ def text_report(period):
                  for g,d in sorted(grades.items(),key=lambda x:-x[1][0]))
     tl="\n".join(f"  {medals[i] if i<3 else '▪️'} {pl}: *{d[0]:.1f} m³* ({d[1]} trips)"
                  for i,(pl,d) in enumerate(sorted(trucks.items(),key=lambda x:-x[1][0])))
+    days:dict={}
+    for t in trips:
+        d=fmt_day(t["logged_at"])
+        if d not in days: days[d]=[0.0,0]
+        days[d][0]+=float(t["volume"]); days[d][1]+=1
+    dl="\n".join(f"  📅 {d}: *{x[0]:.1f} m³* ({x[1]} trips)" for d,x in days.items())
     return (f"📋 *{plabel(period)}*\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"📅 *Jobs*\n{jl}\n  ───────\n  *{tv:.1f} m³ | {tt} trips*\n\n"
+            f"🏗️ *Jobs*\n{jl}\n  ───────\n  *{tv:.1f} m³ | {tt} trips*\n\n"
+            f"📅 *By Date*\n{dl}\n\n"
             f"🧱 *Concrete Grades*\n{gl}\n\n"
             f"🚛 *Trucks*\n{tl}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n_Generated {datetime.now().strftime('%H:%M %d %b %Y')}_")
@@ -505,21 +556,27 @@ def excel_report(period):
     wb = openpyxl.Workbook()
     ws = wb.active; ws.title="Trips"
     hf=Font(bold=True,color="FFFFFF"); hfill=PatternFill("solid",fgColor="1F4E79")
-    for c,h in enumerate(["#","Logged At","Job","Grade","Truck","m³"],1):
+    for c,h in enumerate(["#","Date","Time","Job ID","Job","Job Start Date","Grade","Truck","m³"],1):
         cell=ws.cell(1,c,h); cell.font=hf; cell.fill=hfill
         cell.alignment=Alignment(horizontal="center")
     for i,t in enumerate(trips,2):
-        ws.cell(i,1,i-1); ws.cell(i,2,str(t.get("logged_at",""))[:16])
-        ws.cell(i,3,t["job_name"]); ws.cell(i,4,t.get("concrete_grade") or "N/A")
-        ws.cell(i,5,t["truck_plate"]); ws.cell(i,6,float(t["volume"]))
+        la=t.get("logged_at")
+        ws.cell(i,1,i-1); ws.cell(i,2,fmt_day(la)); ws.cell(i,3,la.strftime("%H:%M") if la else "")
+        ws.cell(i,4,t.get("job_id") or ""); ws.cell(i,5,t["job_name"]); ws.cell(i,6,fmt_day(t.get("job_created")))
+        ws.cell(i,7,t.get("concrete_grade") or "N/A")
+        ws.cell(i,8,t["truck_plate"]); ws.cell(i,9,float(t["volume"]))
     for col in ws.columns: ws.column_dimensions[col[0].column_letter].width=20
+    a, b = period_dates(period)
+    ws.insert_rows(1, 2)
+    ws.cell(1,1,f"{plabel(period)}").font=Font(bold=True, size=13)
     def _sh(title,hdrs,data):
-        s=wb.create_sheet(title); s.append(hdrs)
-        for c in s[1]: c.font=Font(bold=True)
+        s=wb.create_sheet(title); s.append([plabel(period)]); s.append(hdrs)
+        s.cell(1,1).font=Font(bold=True)
+        for c in s[2]: c.font=Font(bold=True)
         for row in data: s.append(row)
     jt:dict={}
     for t in trips:
-        j=t["job_name"]
+        j=trip_job_label(t)
         if j not in jt: jt[j]=[0.0,0]
         jt[j][0]+=float(t["volume"]); jt[j][1]+=1
     _sh("Jobs",["Job","m³","Trips"],[[n,round(v,2),tr] for n,(v,tr) in sorted(jt.items(),key=lambda x:-x[1][0])])
@@ -528,6 +585,12 @@ def excel_report(period):
         g=t.get("concrete_grade") or "N/A"
         if g not in gt: gt[g]=[0.0,0]
         gt[g][0]+=float(t["volume"]); gt[g][1]+=1
+    dt:dict={}
+    for t in sorted(trips, key=lambda x: x["logged_at"]):
+        d=fmt_day(t["logged_at"])
+        if d not in dt: dt[d]=[0.0,0]
+        dt[d][0]+=float(t["volume"]); dt[d][1]+=1
+    _sh("By Date",["Date","m³","Trips"],[[d,round(v,2),tr] for d,(v,tr) in dt.items()])
     _sh("Grades",["Grade","m³","Trips"],[[g,round(v,2),tr] for g,(v,tr) in sorted(gt.items(),key=lambda x:-x[1][0])])
     tt2:dict={}
     for t in trips:
@@ -674,16 +737,18 @@ async def cb_job_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",reply_markup=kb_back()); return
     lines=[]
     for j in jobs:
-        s=job_summary(j["name"]); bd=grade_breakdown(j["name"])
-        block=(f"🟢 *{j['name']}*\n"
+        s=job_summary(j["id"]); bd=grade_breakdown(j["id"])
+        block=(f"🟢 *{job_label(j)}*\n"
                f"   📦 *{float(s['vol']):.1f} m³* | *{s['trips']} trips*")
+        if s.get("last_trip"):
+            block+=f"\n   📅 Trips: {fmt_day(s['first_trip'])} → {fmt_day(s['last_trip'])}"
         if bd:
             block+="\n   🧱 *Grades:*\n"+"\n".join(
                 f"      ▪️ {r['concrete_grade']}: *{float(r['vol']):.1f} m³* ({r['trips']} trips)"
                 for r in bd)
         lines.append(block)
     await q.edit_message_text(
-        "🏗️ *Active Job Sites*\n━━━━━━━━━━━━━━━━━━━━\n\n"+"\n\n".join(lines),
+        f"🏗️ *Active Job Sites* — {fmt_day(date.today())}\n━━━━━━━━━━━━━━━━━━━━\n\n"+"\n\n".join(lines),
         parse_mode="Markdown",reply_markup=kb_back())
 
 
@@ -762,8 +827,8 @@ async def conv_job_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         await update.message.reply_text("🚫 Admin access was removed. This operation was cancelled.")
         return ConversationHandler.END
     name=update.message.text.strip()
-    add_job(name)
-    await update.message.reply_text(f"✅ *Job '{name}' added!*",parse_mode="Markdown",
+    j=add_job(name)
+    await update.message.reply_text(f"✅ *Job added!*\n🏗️ `{job_label(j)}`",parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🆕 Add Another",callback_data="add_job")],
             [InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
@@ -780,7 +845,7 @@ async def cb_complete_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     jobs=get_jobs(status="active")
     if not jobs:
         await q.edit_message_text("_No active jobs._",parse_mode="Markdown",reply_markup=kb_back()); return
-    kb=[[InlineKeyboardButton(f"🏗️ {j['name']}",callback_data=f"do_complete_{j['id']}")] for j in jobs]
+    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"do_complete_{j['id']}")] for j in jobs]
     kb.append([InlineKeyboardButton("⬅️ Back",callback_data="back_main")])
     await q.edit_message_text("✅ *Select job to complete:*",parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(kb))
@@ -791,9 +856,9 @@ async def cb_do_complete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     j=get_job(jid)
     if j:
         set_job_status(jid,"completed")
-        s=job_summary(j["name"])
+        s=job_summary(j["id"])
         await q.edit_message_text(
-            f"✅ *{j['name']}* completed!\n📦 {float(s['vol']):.1f} m³ | {s['trips']} trips",
+            f"✅ *{job_label(j)}* completed on {fmt_day(date.today())}!\n📦 {float(s['vol']):.1f} m³ | {s['trips']} trips",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
 
@@ -804,7 +869,7 @@ async def cb_cancel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     jobs=get_jobs(status="active")
     if not jobs:
         await q.edit_message_text("_No active jobs._",parse_mode="Markdown",reply_markup=kb_back()); return
-    kb=[[InlineKeyboardButton(f"🏗️ {j['name']}",callback_data=f"do_cancel_{j['id']}")] for j in jobs]
+    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"do_cancel_{j['id']}")] for j in jobs]
     kb.append([InlineKeyboardButton("⬅️ Back",callback_data="back_main")])
     await q.edit_message_text("❌ *Select job to cancel:*",parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(kb))
@@ -815,7 +880,7 @@ async def cb_do_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     j=get_job(jid)
     if j:
         set_job_status(jid,"cancelled")
-        await q.edit_message_text(f"❌ *{j['name']}* cancelled.",parse_mode="Markdown",
+        await q.edit_message_text(f"❌ *{job_label(j)}* cancelled on {fmt_day(date.today())}.",parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
 
 
@@ -916,7 +981,7 @@ async def conv_trip_start(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not jobs:
         await q.message.reply_text("⚠️ No active jobs. Ask admin to add one.",
             reply_markup=kb_back()); return ConversationHandler.END
-    kb=[[InlineKeyboardButton(f"🏗️ {j['name']}",callback_data=f"tj_{j['id']}")] for j in jobs]
+    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"tj_{j['id']}")] for j in jobs]
     await q.message.reply_text("📍 *Step 1/4 — Select Job Site:*",
         parse_mode="Markdown",reply_markup=InlineKeyboardMarkup(kb))
     return ASK_JOB
@@ -924,9 +989,10 @@ async def conv_trip_start(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def conv_trip_job(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     q=update.callback_query; await q.answer()
     jid=int(q.data.replace("tj_",""))
-    j=get_job(jid); context.user_data["job"]=j["name"]
+    j=get_job(jid)
+    context.user_data["job"]=job_label(j); context.user_data["job_name"]=j["name"]; context.user_data["job_id"]=j["id"]
     await q.message.reply_text(
-        f"🧱 *Step 2/4 — Select Concrete Grade:*\nJob: `{j['name']}`",
+        f"🧱 *Step 2/4 — Select Concrete Grade:*\nJob: `{job_label(j)}`",
         parse_mode="Markdown",reply_markup=kb_grades())
     return ASK_GRADE
 
@@ -1007,7 +1073,9 @@ async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     job=context.user_data["job"]; grade=context.user_data["grade"]; plate=context.user_data["plate"]
     log.warning(f"Trip submit: user={update.effective_user.id} job={job} grade={grade} plate={plate} vol={vol}")
     try:
-        trip_id = await asyncio.to_thread(save_trip, update.effective_user.id,job,grade,plate,vol,source_id)
+        trip_id = await asyncio.to_thread(
+            save_trip, update.effective_user.id, context.user_data.get("job_name", job), grade, plate, vol, source_id,
+            context.user_data.get("job_id"), job)
         log.warning(f"Trip saved: id={trip_id}")
     except Exception as exc:
         log.exception("Trip save / material deduction failed")
@@ -1022,7 +1090,7 @@ async def conv_trip_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         f"✅ *Trip Saved!*\n"
         f"📍 `{job}`\n"
         f"🧱 `{grade}`  🚛 `{plate}`  📦 `{vol} m³`\n"
-        f"🕐 `{datetime.now().strftime('%H:%M, %d %b %Y')}`",
+        f"🕐 `{datetime.now().strftime('%H:%M')}, {fmt_day(date.today())}`",
         parse_mode="Markdown",reply_markup=kb_trip_done())
     return ConversationHandler.END
 
