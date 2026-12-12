@@ -2,3 +2,5 @@
 .env.save
 cement_stock.db
 *.db
+__pycache__/
+*.pyc
