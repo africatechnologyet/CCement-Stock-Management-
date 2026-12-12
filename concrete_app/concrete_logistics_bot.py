@@ -678,7 +678,7 @@ def kb_trip_done():
 # ─────────────────────────────────────────────
 ADMIN_CALLBACK_PREFIXES = (
     "add_job", "add_truck", "manage_trucks", "clear_trucks",
-    "complete_job", "cancel_job", "do_complete_", "do_cancel_", "jobadd_", "truckadd_",
+    "complete_job", "cancel_job", "do_complete_", "do_cancel_", "cfm_complete_", "cfm_cancel_", "jobadd_", "truckadd_",
     "delete_reports_menu", "delask_", "deldo_",
 )
 TRIP_CALLBACK_PREFIXES = ("log_trip", "tj_", "grade_", "tp_", "plate_", "vol_", "tb_", "tc_")
@@ -903,50 +903,69 @@ async def conv_job_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # ─────────────────────────────────────────────
 # COMPLETE / CANCEL JOB
 # ─────────────────────────────────────────────
-async def cb_complete_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def _job_pick_kb(jobs, prefix):
+    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"{prefix}_{j['id']}")] for j in jobs]
+    kb.append([InlineKeyboardButton("🔙 Back",callback_data="back_main")])
+    return InlineKeyboardMarkup(kb)
+
+def _job_info(j):
+    s=job_summary(j["id"])
+    txt=f"🏗️ `{job_label(j)}`\n📦 {float(s['vol']):.1f} m³ | {s['trips']} trips"
+    if s.get("last_trip"):
+        txt+=f"\n📅 Trips: {fmt_day(s['first_trip'])} → {fmt_day(s['last_trip'])}"
+    return txt
+
+async def _job_menu(update, action):
     q=update.callback_query; await q.answer()
     if not is_admin(q.from_user.id):
         await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back()); return
     jobs=get_jobs(status="active")
     if not jobs:
         await q.edit_message_text("_No active jobs._",parse_mode="Markdown",reply_markup=kb_back()); return
-    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"do_complete_{j['id']}")] for j in jobs]
-    kb.append([InlineKeyboardButton("⬅️ Back",callback_data="back_main")])
-    await q.edit_message_text("✅ *Select job to complete:*",parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(kb))
+    title="✅ *Select job to complete:*" if action=="complete" else "❌ *Select job to cancel:*"
+    await q.edit_message_text(title,parse_mode="Markdown",
+        reply_markup=_job_pick_kb(jobs, "do_complete" if action=="complete" else "do_cancel"))
 
-async def cb_do_complete(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    jid=int(q.data.replace("do_complete_",""))
-    j=get_job(jid)
-    if j:
-        set_job_status(jid,"completed")
-        s=job_summary(j["id"])
-        await q.edit_message_text(
-            f"✅ *{job_label(j)}* completed on {fmt_day(date.today())}!\n📦 {float(s['vol']):.1f} m³ | {s['trips']} trips",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
-
-async def cb_cancel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def _job_ask(update, action):
+    """Step 2: show the job and ask for confirmation before changing it."""
     q=update.callback_query; await q.answer()
     if not is_admin(q.from_user.id):
         await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back()); return
-    jobs=get_jobs(status="active")
-    if not jobs:
-        await q.edit_message_text("_No active jobs._",parse_mode="Markdown",reply_markup=kb_back()); return
-    kb=[[InlineKeyboardButton(f"🏗️ {job_label(j)}",callback_data=f"do_cancel_{j['id']}")] for j in jobs]
-    kb.append([InlineKeyboardButton("⬅️ Back",callback_data="back_main")])
-    await q.edit_message_text("❌ *Select job to cancel:*",parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(kb))
-
-async def cb_do_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    jid=int(q.data.replace("do_cancel_",""))
+    jid=int(q.data.rsplit("_",1)[1])
     j=get_job(jid)
-    if j:
-        set_job_status(jid,"cancelled")
-        await q.edit_message_text(f"❌ *{job_label(j)}* cancelled on {fmt_day(date.today())}.",parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
+    if not j or j.get("status")!="active":
+        await q.edit_message_text("⚠️ That job is no longer active.",reply_markup=kb_back()); return
+    menu="complete_job" if action=="complete" else "cancel_job"
+    if action=="complete":
+        head="✅ *Complete this job?*"; note="It will be closed and removed from the trip list."
+        yes=InlineKeyboardButton("✅ Confirm Complete",callback_data=f"cfm_complete_{jid}")
+    else:
+        head="❌ *Cancel this job?*"; note="It will be marked cancelled and removed from the trip list. Trips already logged are kept."
+        yes=InlineKeyboardButton("❌ Confirm Cancel Job",callback_data=f"cfm_cancel_{jid}")
+    await q.edit_message_text(f"{head}\n\n{_job_info(j)}\n\n{note}",parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup([[yes],[InlineKeyboardButton("🔙 Back",callback_data=menu)]]))
+
+async def _job_do(update, action):
+    q=update.callback_query; await q.answer()
+    if not is_admin(q.from_user.id):
+        await q.edit_message_text("🚫 Admins only.",reply_markup=kb_back()); return
+    jid=int(q.data.rsplit("_",1)[1])
+    j=get_job(jid)
+    if not j or j.get("status")!="active":
+        await q.edit_message_text("⚠️ That job is no longer active.",reply_markup=kb_back()); return
+    set_job_status(jid,"completed" if action=="complete" else "cancelled")
+    cdel_prefix("summary_","breakdown_")
+    head=(f"✅ *Job completed on {fmt_day(date.today())}*" if action=="complete"
+          else f"❌ *Job cancelled on {fmt_day(date.today())}*")
+    await q.edit_message_text(f"{head}\n\n{_job_info(j)}",parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu",callback_data="back_main")]]))
+
+async def cb_complete_menu(update: Update, context: ContextTypes.DEFAULT_TYPE): await _job_menu(update, "complete")
+async def cb_cancel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):   await _job_menu(update, "cancel")
+async def cb_do_complete(update: Update, context: ContextTypes.DEFAULT_TYPE):   await _job_ask(update, "complete")
+async def cb_do_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):     await _job_ask(update, "cancel")
+async def cb_cfm_complete(update: Update, context: ContextTypes.DEFAULT_TYPE):  await _job_do(update, "complete")
+async def cb_cfm_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):    await _job_do(update, "cancel")
 
 
 # ─────────────────────────────────────────────
@@ -1385,6 +1404,8 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_cancel_menu,     pattern="^cancel_job$"),               group=1)
     app.add_handler(CallbackQueryHandler(cb_do_complete,     pattern="^do_complete_\\d+$"),         group=1)
     app.add_handler(CallbackQueryHandler(cb_do_cancel,       pattern="^do_cancel_\\d+$"),           group=1)
+    app.add_handler(CallbackQueryHandler(cb_cfm_complete,    pattern="^cfm_complete_\\d+$"),        group=1)
+    app.add_handler(CallbackQueryHandler(cb_cfm_cancel,      pattern="^cfm_cancel_\\d+$"),          group=1)
     app.add_handler(CallbackQueryHandler(cb_del_menu,        pattern="^delete_reports_menu$"),      group=1)
     app.add_handler(CallbackQueryHandler(cb_del_ask,         pattern="^delask_(daily|weekly|monthly|all)$"), group=1)
     app.add_handler(CallbackQueryHandler(cb_del_do,          pattern="^deldo_(daily|weekly|monthly|all)$"),  group=1)
