@@ -35,7 +35,7 @@ class HistoryStates(StatesGroup):
 NO_ACCESS = error("No access", "Ask an admin for an invite link.")
 
 # One-tap supplier buttons on Step 2, per material. Other suppliers can still be typed.
-QUICK_SUPPLIERS = {"cement": ["Lemi", "Dangote"]}
+QUICK_SUPPLIERS = {"cement": ["Lemi", "Dangote"], "sand": ["Tinsae Tesfaye"]}
 
 def _require_role(db_user, *roles):
     return db_user and db_user.is_active and db_user.role in roles
@@ -66,7 +66,8 @@ async def ask_supplier(target, state):
     await state.set_state(ReceiptStates.supplier)
     data = await state.get_data()
     quick = QUICK_SUPPLIERS.get(data.get("material"), [])
-    rows = [[btn(f"🧱 {n}", f"sup:{n}") for n in quick[i:i + 2]] for i in range(0, len(quick), 2)]
+    icon = MATERIAL_ICON.get(data.get("material"), "🚛")
+    rows = [[btn(f"{icon} {n}", f"sup:{n}") for n in quick[i:i + 2]] for i in range(0, len(quick), 2)]
     sub = "Tap or type name" if quick else "Type supplier"
     await show(target, f"{_head(2, sub)}\n{_so_far(data)}", rows + _step_rows())
 
