@@ -62,6 +62,7 @@ ASK_NEW_JOB_NAME = 10
 CONFIRM_NEW_JOB  = 11
 ASK_NEW_TRUCK    = 20
 CONFIRM_NEW_TRUCK = 21
+ASK_DATE_FROM    = 30
 
 
 # ─────────────────────────────────────────────
@@ -454,14 +455,28 @@ def save_trip(uid, job, grade, plate, vol, source_message_id=None, job_id=None, 
     finally:
         get_pool().putconn(conn)
 
+def _custom_dates(period):
+    """Custom period key 'r_YYYYMMDD_YYYYMMDD' -> (start, end) dates, else None."""
+    m = re.fullmatch(r"r_(\d{8})_(\d{8})", period or "")
+    if not m: return None
+    return (datetime.strptime(m.group(1), "%Y%m%d").date(),
+            datetime.strptime(m.group(2), "%Y%m%d").date())
+
+def custom_key(start, end):
+    return f"r_{start:%Y%m%d}_{end:%Y%m%d}"
+
 def period_dates(period):
     t = date.today()
+    cd = _custom_dates(period)
+    if cd: return cd
     if period == "daily":  return t, t
     if period == "weekly": return t - timedelta(days=t.weekday()), t
     return t.replace(day=1), t
 
 def _range(period):
     t = date.today()
+    cd = _custom_dates(period)
+    if cd: return "logged_at::date BETWEEN %s AND %s", cd
     if period == "daily":  return "logged_at::date=%s", (t,)
     if period == "weekly":
         m = t - timedelta(days=t.weekday())
@@ -517,6 +532,8 @@ def set_user_role(uid, role):
 # ─────────────────────────────────────────────
 def plabel(p):
     a, b = period_dates(p)
+    if _custom_dates(p):
+        return f"Report — {fmt_day(a)}" if a == b else f"Report — {fmt_day(a)} to {fmt_day(b)}"
     if p=="daily":  return f"Daily Report — {fmt_day(a)}"
     if p=="weekly": return f"Weekly Report — {fmt_day(a)} to {fmt_day(b)}"
     return f"Monthly Report — {fmt_day(a)} to {fmt_day(b)}"
@@ -712,7 +729,7 @@ async def authorization_gate(update: Update, context: ContextTypes.DEFAULT_TYPE)
     role = get_role(user.id)
     _UPDATE_ROLE.update(uid=user.id, role=role)
     msg = update.effective_message
-    log.warning(f"Update from {user.id} role={role}: "
+    log.info(f"Update from {user.id} role={role}: "
                 f"{(update.callback_query.data if update.callback_query else (msg.text if msg and msg.text else ''))[:40]!r}")
     if role is None:
         if update.callback_query:
@@ -1033,13 +1050,13 @@ _PERIOD_BTNS = [("daily","📊 Today"),("weekly","📊 This Week"),("monthly","�
 
 async def cb_menu_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ack(update)
-    b=[btn(lbl, f"rep_{p}") for p,lbl in _PERIOD_BTNS]
+    b=[btn(lbl, f"rep_{p}") for p,lbl in _PERIOD_BTNS] + [btn("📊 Custom Dates","rep_custom")]
     await show(update, screen(title("📊","Reports"), "Choose a period"),
                [b[:2], b[2:]] + nav_buttons())
 
 async def cb_menu_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ack(update)
-    b=[btn(lbl, f"exp_{p}") for p,lbl in _PERIOD_BTNS]
+    b=[btn(lbl, f"exp_{p}") for p,lbl in _PERIOD_BTNS] + [btn("📊 Custom Dates","exp_custom")]
     await show(update, screen(title("📊","Excel Export"), "Choose a period"),
                [b[:2], b[2:]] + nav_buttons())
 
@@ -1047,28 +1064,221 @@ async def cb_text_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ack(update)
     period=update.callback_query.data.replace("rep_","")
     await typing(update, context)
-    await show(update, report_html(period),
-               [[btn("🔄 Refresh", f"rep_{period}"), btn("📊 Excel", f"exp_{period}")]]
-               + nav_buttons(back="menu_reports"))
+    extra=[btn("🔄 Refresh", f"rep_{period}"), btn("📊 Excel", f"exp_{period}")]
+    back="rep_custom" if _custom_dates(period) else "menu_reports"
+    await show(update, report_html(period), [extra] + nav_buttons(back=back))
 
 async def cb_excel_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _send_excel(update, context, update.callback_query.data.replace("exp_",""))
+
+async def _send_excel(update, context, period):
     await ack(update, "Preparing the file…")
-    q=update.callback_query; period=q.data.replace("exp_","")
+    q=update.callback_query
     await typing(update, context, ChatAction.UPLOAD_DOCUMENT)
     a,b=period_dates(period)
     sub=fmt_day(a) if a==b else f"{fmt_day(a)} – {fmt_day(b)}"
-    name={"daily":"Daily","weekly":"Weekly","monthly":"Monthly"}[period]
+    name={"daily":"Daily","weekly":"Weekly","monthly":"Monthly"}.get(period, "Custom")
+    fname=f"trips_{period[2:]}.xlsx" if _custom_dates(period) else f"trips_{period}_{date.today()}.xlsx"
     try:
         buf=excel_report(period)
         await context.bot.send_document(
             chat_id=q.message.chat_id,
-            document=InputFile(buf,filename=f"trips_{period}_{date.today()}.xlsx"),
+            document=InputFile(buf,filename=fname),
             caption=screen(title("📊", f"{name} Export"), sub), parse_mode=PARSE)
     except Exception:
         log.exception("Excel export failed")
         await q.message.reply_text(error("Export failed", "Please try again in a minute."),
                                    parse_mode=PARSE, reply_markup=kb_back())
 
+
+# ─────────────────────────────────────────────
+# CUSTOM REPORT PERIOD (quick ranges + calendar)
+# ─────────────────────────────────────────────
+def _quick_ranges():
+    t = date.today()
+    first_this = t.replace(day=1)
+    last_prev = first_this - timedelta(days=1)
+    first_prev = last_prev.replace(day=1)
+    return [
+        ("Yesterday",  t - timedelta(days=1), t - timedelta(days=1)),
+        ("Last 7 Days",  t - timedelta(days=6), t),
+        ("Last 30 Days", t - timedelta(days=29), t),
+        (f"{first_prev.strftime('%b')} {first_prev.year}", first_prev, last_prev),
+        (f"Year {t.year}", date(t.year, 1, 1), t),
+    ]
+
+def _parse_date(text):
+    """Accepts 01/11/2026, 1-11-2026, 2026-11-01, 01.11.2026, 1/11 (this year) or 'today'."""
+    t = (text or "").strip().lower()
+    if t in ("today", "now"): return date.today()
+    t = t.replace(".", "/").replace("-", "/").replace(" ", "")
+    for fmt in ("%d/%m/%Y", "%Y/%m/%d", "%d/%m/%y"):
+        try: return datetime.strptime(t, fmt).date()
+        except ValueError: pass
+    try:
+        return datetime.strptime(t, "%d/%m").date().replace(year=date.today().year)
+    except ValueError:
+        return None
+
+async def cb_custom_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    mode=update.callback_query.data.split("_",1)[0]          # rep (view) or exp (Excel)
+    back="menu_reports" if mode=="rep" else "menu_export"
+    b=[btn(f"📊 {lbl}", f"{mode}_{custom_key(a,z)}") for lbl,a,z in _quick_ranges()]
+    b.append(btn("📊 Pick Dates", f"{mode}_dates"))
+    head=title("📊","Custom Report") if mode=="rep" else title("📊","Custom Export")
+    await show(update, screen(head, "Choose the dates"), [b[i:i+2] for i in range(0,len(b),2)] + nav_buttons(back=back))
+
+_MONTHS=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+
+def _picker_screen(ud, note=None):
+    rows=[row(None, f"{'Start':<8}{(fmt_day(ud.get('dt_from')) or 'not set'):>16}"),
+          row(None, f"{'End':<8}{(fmt_day(ud.get('dt_to')) or 'not set'):>16}")]
+    head=title("📊","Custom Report") if ud.get("dt_mode","rep")=="rep" else title("📊","Custom Export")
+    text=screen(head, "Tap a date, or type one", table(rows))
+    return f"{note}\n{text}" if note else text
+
+def _picker_kb(ud):
+    go=btn("✅ Show Report","dt_go") if ud.get("dt_mode","rep")=="rep" else btn("✅ Export Excel","dt_go")
+    return keyboard([[btn("📊 Start Date","dt_set_s"), btn("📊 End Date","dt_set_e")],
+                     [go],
+                     [btn("⬅️ Back", f"dt_back_{ud.get('dt_mode','rep')}"), btn("🏠 Home","dt_home")]])
+
+def _shift_month(y,m,delta):
+    i=y*12+(m-1)+delta
+    return i//12, i%12+1
+
+def _calendar_kb(which, y, m, ud):
+    """which: 's' (start) or 'e' (end). Future days, and end days before the start, can't be picked."""
+    import calendar
+    today=date.today(); lo=ud.get("dt_from") if which=="e" else None
+    py,pm=_shift_month(y,m,-1); ny,nm=_shift_month(y,m,1)
+    nav=[btn("‹", f"dt_nav_{which}_{py}{pm:02d}"), btn(f"{_MONTHS[m-1]} {y}", "dt_noop")]
+    if (ny,nm)<=(today.year,today.month):
+        nav.append(btn("›", f"dt_nav_{which}_{ny}{nm:02d}"))
+    rows=[nav, [btn(d,"dt_noop") for d in ("Mo","Tu","We","Th","Fr","Sa","Su")]]
+    chosen=ud.get("dt_from") if which=="s" else ud.get("dt_to")
+    for week in calendar.Calendar(firstweekday=0).monthdayscalendar(y,m):
+        r=[]
+        for day in week:
+            if day==0: r.append(btn(" ","dt_noop")); continue
+            d=date(y,m,day)
+            if d>today or (lo and d<lo): r.append(btn("·","dt_noop"))
+            else: r.append(btn(f"[{day}]" if d==chosen else str(day), f"dt_day_{which}_{d:%Y%m%d}"))
+        rows.append(r)
+    rows.append([btn("📊 Today", f"dt_day_{which}_{today:%Y%m%d}")])
+    rows.append([btn("⬅️ Back","dt_back"), btn("🏠 Home","dt_home")])
+    return keyboard(rows)
+
+def _calendar_screen(which, ud):
+    if which=="s":
+        return screen(title("📊","Start Date"), "First day of the report")
+    return screen(title("📊","End Date"), f"From {fmt_day(ud.get('dt_from'))}" if ud.get("dt_from") else "Last day of the report")
+
+def _apply_date(ud, which, d):
+    """Sets start or end. Returns a short problem text, or None."""
+    if d>date.today(): return "That date is in the future."
+    if which=="s":
+        ud["dt_from"]=d
+        if ud.get("dt_to") and ud["dt_to"]<d:
+            ud.pop("dt_to",None); return "End date cleared. Pick it again."
+    else:
+        if ud.get("dt_from") and d<ud["dt_from"]:
+            return f"End must be on/after {fmt_day(ud['dt_from'])}."
+        ud["dt_to"]=d
+    return None
+
+async def conv_dates_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await ack(update)
+    ud=context.user_data
+    ud["dt_mode"]=update.callback_query.data.split("_",1)[0]
+    ud.pop("dt_from",None); ud["dt_to"]=date.today(); ud.pop("dt_pick",None)
+    await show(update, _picker_screen(ud), _picker_kb(ud))
+    return ASK_DATE_FROM
+
+async def conv_dates_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await ack(update)
+    ud=context.user_data; which=update.callback_query.data[-1]
+    ud["dt_pick"]=which
+    cur=(ud.get("dt_from") if which=="s" else ud.get("dt_to")) or ud.get("dt_from") or date.today()
+    await show(update, _calendar_screen(which, ud), _calendar_kb(which, cur.year, cur.month, ud))
+    return ASK_DATE_FROM
+
+async def conv_dates_nav(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await ack(update)
+    _,_,which,ym=update.callback_query.data.split("_")
+    y,m=int(ym[:4]),int(ym[4:])
+    today=date.today()
+    if (y,m)>(today.year,today.month): y,m=today.year,today.month
+    await show(update, _calendar_screen(which, context.user_data), _calendar_kb(which, y, m, context.user_data))
+    return ASK_DATE_FROM
+
+async def conv_dates_day(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    _,_,which,ds=update.callback_query.data.split("_")
+    ud=context.user_data
+    warn=_apply_date(ud, which, datetime.strptime(ds,"%Y%m%d").date())
+    await ack(update, warn, alert=bool(warn))
+    ud.pop("dt_pick",None)
+    await show(update, _picker_screen(ud), _picker_kb(ud))
+    return ASK_DATE_FROM
+
+async def conv_dates_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await ack(update)
+    ud=context.user_data; ud.pop("dt_pick",None)
+    await show(update, _picker_screen(ud), _picker_kb(ud))
+    return ASK_DATE_FROM
+
+async def conv_dates_noop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await ack(update)
+    return ASK_DATE_FROM
+
+async def conv_dates_typed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    ud=context.user_data
+    d=_parse_date(update.message.text)
+    if not d:
+        await show(update, _picker_screen(ud, error("Date not understood", "Type it like 01/11/2026.")), _picker_kb(ud))
+        return ASK_DATE_FROM
+    which=ud.pop("dt_pick",None) or ("s" if not ud.get("dt_from") else "e")
+    warn=_apply_date(ud, which, d)
+    await show(update, _picker_screen(ud, error("Check the date", warn) if warn else None), _picker_kb(ud))
+    return ASK_DATE_FROM
+
+def _clear_dates(ud):
+    for k in ("dt_from","dt_to","dt_mode","dt_pick"): ud.pop(k,None)
+
+async def conv_dates_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q=update.callback_query; ud=context.user_data
+    start,end=ud.get("dt_from"),ud.get("dt_to")
+    if not start or not end:
+        await ack(update, "Pick the " + ("start" if not start else "end") + " date first.", alert=True)
+        return ASK_DATE_FROM
+    mode=ud.get("dt_mode","rep")
+    _clear_dates(ud)
+    period=custom_key(start,end)
+    if mode=="exp":
+        await _send_excel(update, context, period)
+    else:
+        await ack(update)
+        await typing(update, context)
+        await show(update, report_html(period),
+                   [[btn("📊 Other Dates","rep_dates"), btn("📊 Excel", f"exp_{period}")]] + nav_buttons(back="menu_reports"))
+    return ConversationHandler.END
+
+async def conv_dates_leave(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """⬅️ Back to the custom menu, or 🏠 Home."""
+    _clear_dates(context.user_data)
+    data=update.callback_query.data
+    if data=="dt_home":
+        await cb_back_main(update, context)
+    else:
+        mode=data.rsplit("_",1)[1]
+        await ack(update)
+        b=[btn(f"📊 {lbl}", f"{mode}_{custom_key(a,z)}") for lbl,a,z in _quick_ranges()]
+        b.append(btn("📊 Pick Dates", f"{mode}_dates"))
+        head=title("📊","Custom Report") if mode=="rep" else title("📊","Custom Export")
+        await show(update, screen(head, "Choose the dates"),
+                   [b[i:i+2] for i in range(0,len(b),2)] + nav_buttons(back="menu_reports" if mode=="rep" else "menu_export"))
+    return ConversationHandler.END
 
 # ─────────────────────────────────────────────
 # LOG TRIP  Job→Grade→Truck→Confirm→Volume→Save
@@ -1273,7 +1483,7 @@ async def conv_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 def report_html(period):
     trips = fetch_trips(period)
     a, b = period_dates(period)
-    name = {"daily":"Daily Report","weekly":"Weekly Report","monthly":"Monthly Report"}[period]
+    name = {"daily":"Daily Report","weekly":"Weekly Report","monthly":"Monthly Report"}.get(period, "Custom Report")
     sub = fmt_day(a) if a == b else f"{fmt_day(a)} – {fmt_day(b)}"
     if not trips:
         return screen(title("📊", name), sub, "No trips recorded.")
@@ -1501,6 +1711,22 @@ def main():
     app.add_handler(add_job_conv,   group=0)
     app.add_handler(add_truck_conv, group=0)
     app.add_handler(log_trip_conv,  group=0)
+    custom_dates_conv=ConversationHandler(
+        entry_points=[CallbackQueryHandler(conv_dates_start,pattern="^(rep|exp)_dates$")],
+        states={
+            ASK_DATE_FROM:[MessageHandler(filters.TEXT&~filters.COMMAND,conv_dates_typed),
+                           CallbackQueryHandler(conv_dates_open,pattern="^dt_set_[se]$"),
+                           CallbackQueryHandler(conv_dates_nav, pattern="^dt_nav_[se]_\\d{6}$"),
+                           CallbackQueryHandler(conv_dates_day, pattern="^dt_day_[se]_\\d{8}$"),
+                           CallbackQueryHandler(conv_dates_back,pattern="^dt_back$"),
+                           CallbackQueryHandler(conv_dates_noop,pattern="^dt_noop$"),
+                           CallbackQueryHandler(conv_dates_go,  pattern="^dt_go$")],
+        },
+        fallbacks=[CallbackQueryHandler(conv_dates_leave,pattern="^dt_(home|back_rep|back_exp)$"),
+                   CommandHandler("cancel",conv_cancel)],
+        allow_reentry=True,
+    )
+    app.add_handler(custom_dates_conv, group=0)
 
     # Then all other handlers (group 1)
     app.add_handler(TypeHandler(Update, authorization_gate), group=-1)
@@ -1522,8 +1748,9 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_del_do,          pattern="^deldo_(daily|weekly|monthly|all)$"),  group=1)
     app.add_handler(CallbackQueryHandler(cb_menu_reports,    pattern="^menu_reports$"),             group=1)
     app.add_handler(CallbackQueryHandler(cb_menu_export,     pattern="^menu_export$"),              group=1)
-    app.add_handler(CallbackQueryHandler(cb_text_report,     pattern="^rep_(daily|weekly|monthly)$"),group=1)
-    app.add_handler(CallbackQueryHandler(cb_excel_report,    pattern="^exp_(daily|weekly|monthly)$"),group=1)
+    app.add_handler(CallbackQueryHandler(cb_text_report,     pattern="^rep_(daily|weekly|monthly|r_\\d{8}_\\d{8})$"),group=1)
+    app.add_handler(CallbackQueryHandler(cb_excel_report,    pattern="^exp_(daily|weekly|monthly|r_\\d{8}_\\d{8})$"),group=1)
+    app.add_handler(CallbackQueryHandler(cb_custom_menu,     pattern="^(rep|exp)_custom$"),           group=1)
     app.add_handler(CallbackQueryHandler(cb_noop,            pattern="^noop$"),                        group=1)
 
     async def error_handler(update, context):
