@@ -1455,6 +1455,11 @@ async def conv_trip_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             save_trip, update.effective_user.id, ud.get("job_name", job), grade, plate, vol,
             q.message.message_id, ud.get("job_id"), job)
         log.warning(f"Trip saved: id={trip_id}")
+    except ValueError as exc:
+        # Expected business refusals (not enough stock, missing mix design): one line, no trace.
+        log.warning(f"Trip not saved: {exc}")
+        await show(update, _save_error_html(exc) + "\n" + DIVIDER, kb_save_trip())
+        return CONFIRM_SAVE
     except Exception as exc:
         log.exception("Trip save / material deduction failed")
         await show(update, _save_error_html(exc) + "\n" + DIVIDER, kb_save_trip())
