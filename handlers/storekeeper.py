@@ -34,6 +34,9 @@ class HistoryStates(StatesGroup):
 
 NO_ACCESS = error("No access", "Ask an admin for an invite link.")
 
+# One-tap supplier buttons on Step 2, per material. Other suppliers can still be typed.
+QUICK_SUPPLIERS = {"cement": ["Lemi", "Dangote"]}
+
 def _require_role(db_user, *roles):
     return db_user and db_user.is_active and db_user.role in roles
 
@@ -62,7 +65,10 @@ async def ask_material(target, state):
 async def ask_supplier(target, state):
     await state.set_state(ReceiptStates.supplier)
     data = await state.get_data()
-    await show(target, f"{_head(2, 'Type supplier')}\n{_so_far(data)}", _step_rows())
+    quick = QUICK_SUPPLIERS.get(data.get("material"), [])
+    rows = [[btn(f"🧱 {n}", f"sup:{n}") for n in quick[i:i + 2]] for i in range(0, len(quick), 2)]
+    sub = "Tap or type name" if quick else "Type supplier"
+    await show(target, f"{_head(2, sub)}\n{_so_far(data)}", rows + _step_rows())
 
 async def ask_truck(target, state):
     await state.set_state(ReceiptStates.truck)
@@ -121,6 +127,11 @@ async def receive_material(cb: CallbackQuery, state: FSMContext):
 async def receive_supplier(message: Message, state: FSMContext):
     await state.update_data(supplier=message.text.strip())
     await ask_truck(message, state)
+
+@router.callback_query(ReceiptStates.supplier, F.data.startswith("sup:"))
+async def receive_supplier_button(cb: CallbackQuery, state: FSMContext):
+    await state.update_data(supplier=cb.data.split(":", 1)[1])
+    await ask_truck(cb, state)
 
 @router.message(ReceiptStates.truck, F.text, ~F.text.startswith("/"))
 async def receive_truck(message: Message, state: FSMContext):
